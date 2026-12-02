@@ -67,6 +67,8 @@ struct GatewayRow {
     credential_token_hash: String,
     credential_status: String,
     credential_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    previous_credential_token_hash: String,
+    previous_credential_valid_until: Option<chrono::DateTime<chrono::Utc>>,
     link_token_hash: String,
     link_token_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     version: Option<String>,
@@ -99,13 +101,19 @@ struct GatewayRow {
     created_at: Option<chrono::DateTime<chrono::Utc>>,
     last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    quarantined_at: Option<chrono::DateTime<chrono::Utc>>,
+    quarantine_reason: Option<String>,
 }
 
+/// 旧库里的历史值（`Running` 改名成 `Linked`；`Failed` 已从契约删除）在这里归一：
+/// 读到旧值不影响使用，下次状态上报会把行改写为新值。
 fn parse_lifecycle(value: &str) -> GatewayInstanceLifecycleState {
     match value {
         "Initializing" => GatewayInstanceLifecycleState::Initializing,
-        "Running" => GatewayInstanceLifecycleState::Running,
-        "Failed" => GatewayInstanceLifecycleState::Failed,
+        // `Linked` = 已接入并在上报；旧名 `Running` 与它同义。
+        "Linked" | "Running" => GatewayInstanceLifecycleState::Linked,
+        // 旧 `Failed` 没有任何写入方（见 docs/design/gateway-instance-states.md G1），
+        // 落到下面的兜底：当作未接入。
         _ => GatewayInstanceLifecycleState::Provisioned,
     }
 }
@@ -114,8 +122,7 @@ fn lifecycle_name(state: GatewayInstanceLifecycleState) -> &'static str {
     match state {
         GatewayInstanceLifecycleState::Provisioned => "Provisioned",
         GatewayInstanceLifecycleState::Initializing => "Initializing",
-        GatewayInstanceLifecycleState::Running => "Running",
-        GatewayInstanceLifecycleState::Failed => "Failed",
+        GatewayInstanceLifecycleState::Linked => "Linked",
     }
 }
 
@@ -173,6 +180,10 @@ impl GatewayRow {
             credential_token_hash: self.credential_token_hash,
             credential_status: parse_credential_status(&self.credential_status),
             credential_expires_at: self.credential_expires_at.map(|value| value.to_rfc3339()),
+            previous_credential_token_hash: self.previous_credential_token_hash,
+            previous_credential_valid_until: self
+                .previous_credential_valid_until
+                .map(|value| value.to_rfc3339()),
             link_token_hash: self.link_token_hash,
             link_token_expires_at: self.link_token_expires_at.map(|value| value.to_rfc3339()),
             version: self.version,
@@ -215,6 +226,10 @@ impl GatewayRow {
             archived_at: self.archived_at.map(|value| {
                 DateTime::from_rfc3339(&value.to_rfc3339()).unwrap_or_else(DateTime::now)
             }),
+            quarantined_at: self.quarantined_at.map(|value| {
+                DateTime::from_rfc3339(&value.to_rfc3339()).unwrap_or_else(DateTime::now)
+            }),
+            quarantine_reason: self.quarantine_reason,
         }
     }
 }
@@ -313,7 +328,9 @@ fn parse_optional_timestamptz(value: &Option<String>) -> Option<chrono::DateTime
 }
 
 const GATEWAY_COLUMNS: &str = "gateway_id, instance_id, credential_token_hash, \
-                               credential_status, credential_expires_at, link_token_hash, \
+                               credential_status, credential_expires_at, \
+                               previous_credential_token_hash, previous_credential_valid_until, \
+                               link_token_hash, \
                                link_token_expires_at, version, gops_version, gx_version, gwlinkd_version, status, health, memory_bytes, cpu_percent, \
                                public_base_url, \
                                uptime_seconds, agent_count, online_agents, offline_agents, last_seen_lag_seconds, \
@@ -321,7 +338,7 @@ const GATEWAY_COLUMNS: &str = "gateway_id, instance_id, credential_token_hash, \
                                memory_total_bytes, load_1m, load_5m, load_15m, \
                                disk_usage_percent, disk_total_bytes, disk_available_bytes, \
                                lifecycle_state, initialized_at, created_at, last_seen_at, \
-                               archived_at";
+                               archived_at, quarantined_at, quarantine_reason";
 
 /// Upsert 一台 Agent 的运行状态。
 ///
@@ -419,7 +436,7 @@ impl Store for PgStore {
                  last_ingest_at = $16, memory_total_bytes = $17, \
                  load_1m = $18, load_5m = $19, load_15m = $20, \
                  disk_usage_percent = $21, disk_total_bytes = $22, disk_available_bytes = $23, \
-                 lifecycle_state = 'Running', \
+                 lifecycle_state = 'Linked', \
                  initialized_at = COALESCE(initialized_at, NOW()), \
                  archived_at = CASE WHEN $4 = 'online' THEN NULL ELSE archived_at END, \
                  last_seen_at = $24 \
@@ -461,12 +478,12 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await
         .source_raw_err(StoreReason::Sql, "upsert gateway status")?;
-        // 首次上报 → Running（记录转变事件）。
-        if prev != Some(GatewayInstanceLifecycleState::Running) {
+        // 首次上报 → Linked（记录转变事件）。
+        if prev != Some(GatewayInstanceLifecycleState::Linked) {
             self.record_lifecycle_event(
                 &update.gateway_id,
                 prev,
-                GatewayInstanceLifecycleState::Running,
+                GatewayInstanceLifecycleState::Linked,
             )
             .await?;
         }
@@ -498,6 +515,24 @@ impl Store for PgStore {
             .execute(&self.pool)
             .await
             .source_raw_err(StoreReason::Sql, "set gateway archived_at")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_gateway_quarantined(
+        &self,
+        gateway_id: &str,
+        quarantined_at: Option<DateTime>,
+        reason: Option<String>,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE gateways SET quarantined_at = $2, quarantine_reason = $3 WHERE gateway_id = $1",
+        )
+        .bind(gateway_id)
+        .bind(quarantined_at.map(|value| value.to_chrono()))
+        .bind(reason)
+        .execute(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "set gateway quarantined_at")?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -583,7 +618,8 @@ impl Store for PgStore {
         let expires_at = parse_optional_timestamptz(&expires_at);
         let result = sqlx::query(
             "UPDATE gateways SET credential_token_hash = $2, credential_status = 'active', \
-                 credential_expires_at = $3, archived_at = NULL \
+                 credential_expires_at = $3, previous_credential_token_hash = '', \
+                 previous_credential_valid_until = NULL, archived_at = NULL \
              WHERE gateway_id = $1",
         )
         .bind(gateway_id)
@@ -592,6 +628,32 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await
         .source_raw_err(StoreReason::Sql, "update gateway credential")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn rotate_gateway_credential(
+        &self,
+        gateway_id: &str,
+        token_hash: &str,
+        expires_at: Option<String>,
+        previous_valid_until: Option<String>,
+    ) -> Result<bool, StoreError> {
+        let expires_at = parse_optional_timestamptz(&expires_at);
+        let previous_valid_until = parse_optional_timestamptz(&previous_valid_until);
+        // 旧指纹降级成「上一份」（单条 UPDATE，避免读到「已换新、旧还没记」的空窗）。
+        let result = sqlx::query(
+            "UPDATE gateways SET previous_credential_token_hash = credential_token_hash, \
+                 previous_credential_valid_until = $4, credential_token_hash = $2, \
+                 credential_status = 'active', credential_expires_at = $3, archived_at = NULL \
+             WHERE gateway_id = $1",
+        )
+        .bind(gateway_id)
+        .bind(token_hash)
+        .bind(expires_at)
+        .bind(previous_valid_until)
+        .execute(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "rotate gateway credential")?;
         Ok(result.rows_affected() > 0)
     }
 

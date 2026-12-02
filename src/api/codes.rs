@@ -84,6 +84,8 @@ codes! {
     GATEWAY_NOT_REPORTED => "gateway_not_reported",
     GATEWAY_ONLINE_CANNOT_ARCHIVE => "gateway_online_cannot_archive",
     GATEWAY_ONLINE_CANNOT_RELEASE => "gateway_online_cannot_release",
+    GATEWAY_QUARANTINED => "gateway_quarantined",
+    GATEWAY_QUARANTINE_FAILED => "gateway_quarantine_failed",
     GATEWAY_STATUS_UPDATE_FAILED => "gateway_status_update_failed",
     GATEWAY_STORE_UNAVAILABLE => "gateway_store_unavailable",
     INSTALL_ALL_UNAVAILABLE => "install_all_unavailable",
@@ -209,6 +211,7 @@ mod tests {
         assert_eq!(WP_INS_ID_CONFLICT, "wp_ins_id_conflict");
         assert_eq!(WP_INS_ID_INVALID, "wp_ins_id_invalid");
         assert_eq!(GATEWAY_NOT_ARCHIVED, "gateway_not_archived");
+        assert_eq!(GATEWAY_QUARANTINED, "gateway_quarantined");
         assert_eq!(GATEWAY_BINDING_NOT_FOUND, "gateway_binding_not_found");
         assert_eq!(
             GATEWAY_ONLINE_CANNOT_RELEASE,

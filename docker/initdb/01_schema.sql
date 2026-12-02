@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS gateways (
   credential_token_hash TEXT NOT NULL DEFAULT '',
   credential_status TEXT NOT NULL DEFAULT 'active',
   credential_expires_at TIMESTAMPTZ,
+  previous_credential_token_hash TEXT NOT NULL DEFAULT '',
+  previous_credential_valid_until TIMESTAMPTZ,
   link_token_hash TEXT NOT NULL DEFAULT '',
   link_token_expires_at TIMESTAMPTZ,
   version TEXT,
@@ -56,6 +58,19 @@ ALTER TABLE gateways ADD COLUMN IF NOT EXISTS gwlinkd_version TEXT;
 -- 幂等补列（既有库）：归档时刻（NULL = 未归档）。归档是**标记**：默认视图不再显示这台网关，
 -- 状态/历史全留；只归档离线网关，重新上线（换证注册或重新上报 online）时自动清空。
 ALTER TABLE gateways ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+
+-- 幂等补列（既有库）：隔离时刻 + 原因（NULL = 未隔离）。
+-- 隔离是**运维闸门**，与归档正交：归档是「从日常视图里收起来」，隔离是「别碰它」。
+-- 被隔离的网关，中心不再向它发起任何下发（发布计划 / 命令 / 全局策略），只读查询照常；
+-- 且**不**因为网关重新上线而自动解除 —— 隔离是人的决定，归档不是。
+ALTER TABLE gateways ADD COLUMN IF NOT EXISTS quarantined_at TIMESTAMPTZ;
+ALTER TABLE gateways ADD COLUMN IF NOT EXISTS quarantine_reason TEXT;
+
+-- 幂等补列（既有库）：轮换后用「上一份」证书的宽限期。
+-- 换证是「中心先生效、网关随后才用新证书」：宽限窗口内旧证书仍被接受，
+-- 避免客户端重建慢半拍就被打成 401（旧值 = 空串/NULL，即无宽限）。
+ALTER TABLE gateways ADD COLUMN IF NOT EXISTS previous_credential_token_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE gateways ADD COLUMN IF NOT EXISTS previous_credential_valid_until TIMESTAMPTZ;
 
 -- 网关-客户绑定（映射模型 GatewayCustomerBinding）：
 --   customer_id 是**权威值**；revision 在换绑时递增；applied_* 由网关状态上报回填。

@@ -90,8 +90,8 @@ use admin_ops::{
     admin_package_source_latest, admin_publish_release, admin_publish_release_batch,
     admin_release_gateway_wp_ins_id, admin_resolve_cos, admin_resolve_github_release,
     admin_retry_upgrade_plan, admin_rotate_gateway_link_token, admin_set_gateway_archived,
-    admin_set_release_status, admin_set_upgrade_plan_archived, admin_show_gateway_status,
-    admin_view_gateway_list, admin_view_upgrade_plan,
+    admin_set_gateway_quarantined, admin_set_release_status, admin_set_upgrade_plan_archived,
+    admin_show_gateway_status, admin_view_gateway_list, admin_view_upgrade_plan,
 };
 use gateway_ops::{
     download_release_artifact, get_gateway_initial_config, get_gateway_upgrade_plan,
@@ -594,6 +594,11 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/gateways/{gateway_id}/archive",
             post(admin_set_gateway_archived),
+        )
+        // 管理面：隔离 / 解除隔离一台网关（运维闸门：隔离后不再向它发起任何下发，在线也合法）
+        .route(
+            "/api/v1/admin/gateways/{gateway_id}/quarantine",
+            post(admin_set_gateway_quarantined),
         )
         // 管理面：生成单台网关的「手动升级」执行脚本（按组件 + 版本命名；只生成脚本，不建计划）
         .route(

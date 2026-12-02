@@ -80,6 +80,40 @@ pub(super) async fn ensure_gateway_exists(state: &ApiState, gateway_id: &str) ->
     }
 }
 
+/// 下发类管理动作的公共前置：网关必须存在、**且未被隔离**。
+///
+/// 隔离 = 中心不再向它发起任何下发（发布计划 / 命令 / 全局策略）；只读查询不走这里。
+/// 返回 `Some(response)` = 直接回给调用方（404 / 409 / 500）；`None` = 前置通过。
+pub(super) async fn ensure_gateway_dispatchable(
+    state: &ApiState,
+    gateway_id: &str,
+) -> Option<Response> {
+    match state.store.get_gateway(gateway_id).await {
+        Ok(Some(stored)) if super::admin_ops::gateway_is_quarantined(&stored) => Some(
+            ApiError::conflict(
+                codes::GATEWAY_QUARANTINED,
+                format!(
+                    "gateway {gateway_id} is quarantined; lift the quarantine before dispatching"
+                ),
+            )
+            .into_response(),
+        ),
+        Ok(Some(_)) => None,
+        Ok(None) => {
+            Some(ApiError::not_found(codes::GATEWAY_NOT_FOUND, "gateway not found").into_response())
+        }
+        Err(err) => Some(
+            ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_STORE_UNAVAILABLE,
+                "failed to load gateway",
+                err.display_chain(),
+            )
+            .into_response(),
+        ),
+    }
+}
+
 /// 网关轮询：租一条 pending 命令。没有命令 → `204 No Content`。
 pub async fn poll_command(
     State(state): State<ApiState>,
@@ -101,6 +135,23 @@ pub async fn poll_command(
     let Some(proxy) = state.proxy.as_ref() else {
         return proxy_unavailable();
     };
+    // 隔离闸门：隔离期间不租命令（已入队的也不发）—— 否则「先入队、后隔离」的漏网会照常执行。
+    // 命令留在队列里，解除隔离后继续被拉走（隔离是「暂缓 + 不再新增」，不是「撤销已入队」）。
+    match state.store.get_gateway(&query.gateway_id).await {
+        Ok(Some(stored)) if super::admin_ops::gateway_is_quarantined(&stored) => {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_STORE_UNAVAILABLE,
+                "failed to load gateway",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    }
     // 本期固定 limit=1：命令都是小请求，逐条执行便于回传与定位。
     let _ = query.limit;
     match proxy.lease_command(&query.gateway_id).await {
@@ -305,7 +356,7 @@ pub async fn admin_run_diagnose(
     if let Err(response) = super::admin_auth::require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    if let Some(response) = ensure_gateway_exists(&state, &gateway_id).await {
+    if let Some(response) = ensure_gateway_dispatchable(&state, &gateway_id).await {
         return response;
     }
     let Some(proxy) = state.proxy.as_ref() else {
@@ -353,7 +404,7 @@ pub async fn admin_report_agents(
     if let Err(response) = super::admin_auth::require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    if let Some(response) = ensure_gateway_exists(&state, &gateway_id).await {
+    if let Some(response) = ensure_gateway_dispatchable(&state, &gateway_id).await {
         return response;
     }
     // 旧 gwlinkd 不认识 `report-agents`，会在执行时回 400；能提前判定就提前拒，
@@ -508,7 +559,7 @@ pub async fn admin_restart_gateway(
         )
         .into_response();
     };
-    if let Some(response) = ensure_gateway_exists(&state, &gateway_id).await {
+    if let Some(response) = ensure_gateway_dispatchable(&state, &gateway_id).await {
         return response;
     }
     let Some(proxy) = state.proxy.as_ref() else {

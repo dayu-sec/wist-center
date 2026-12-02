@@ -26,7 +26,7 @@ use super::{
     error::ApiError,
     extract::{ApiJson, ApiQuery},
     rate_limit,
-    wparse_proxy_api::ensure_gateway_exists,
+    wparse_proxy_api::ensure_gateway_dispatchable,
 };
 
 /// `GET /api/v1/admin/wparse/repos`。
@@ -187,7 +187,7 @@ pub async fn admin_publish_wparse_release(
         Err(response) => return response,
     };
     for gateway_id in &targets {
-        if let Some(response) = ensure_gateway_exists(&state, gateway_id).await {
+        if let Some(response) = ensure_gateway_dispatchable(&state, gateway_id).await {
             return response;
         }
     }

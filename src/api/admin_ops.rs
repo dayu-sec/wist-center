@@ -83,6 +83,13 @@ pub struct AdminGatewayInstanceView {
     /// 页面据此显示「已归档」与「取消归档」。
     #[serde(default)]
     pub archived_at: Option<DateTime>,
+    /// 隔离时刻；`None` = 正常。隔离 = 中心不再向它发起任何下发（发布计划 / 命令 / 全局策略），
+    /// 只读查询与它自己的状态上报不受影响；与归档正交，且**不会**因网关重新上线而自动解除。
+    #[serde(default)]
+    pub quarantined_at: Option<DateTime>,
+    /// 隔离原因（交接说明，可空；解除隔离时一并清空）。
+    #[serde(default)]
+    pub quarantine_reason: Option<String>,
     /// 业务身份绑定（与 Center 管理面字段 `customer_id` 同名；数据面称 `tenant_id`）。
     #[serde(default)]
     pub customer_id: Option<String>,
@@ -108,6 +115,32 @@ pub struct AdminGatewayInstanceView {
     /// 页面用它告诉操作员「网关实际报了什么」，免得只能上机查。
     #[serde(default)]
     pub reported_tenant_id: Option<String>,
+    /// 最后一个状态上报时刻（原始证据）；`None` = **从未上报过**。
+    ///
+    /// 这一列只有「状态上报」会写（注册 / 发证不写），所以 `None` 与「上报过但已掉线」
+    /// 在数据上是可分的 —— 而这个区分不能靠「在不在状态列表里」去猜。
+    #[serde(default)]
+    pub last_seen_at: Option<DateTime>,
+    /// 可达性派生值（服务端权威，与列表页/态势页同一口径）：
+    /// `online` / `offline` / `never_reported`。
+    ///
+    /// 状态接口只返回**上报过**的网关，所以它只有 online / offline 两值，且「缺席」既可能是
+    /// 从未上报、也可能是被归档过滤掉了 —— 单靠它无法区分。这里显式给出三值。
+    #[serde(default)]
+    pub reachability: String,
+}
+
+/// 可达性派生：`never_reported`（无 `last_seen_at`）/ `online` / `offline`。
+///
+/// 判在**服务端**而不是前端：在线窗口是中心的常量（90s），两边各写一份只会漂。
+fn gateway_reachability(gateway: &StoredGateway) -> &'static str {
+    if gateway.last_seen_at.is_none() {
+        "never_reported"
+    } else if gateway_is_online(gateway) {
+        "online"
+    } else {
+        "offline"
+    }
 }
 
 /// 实例视图（列表与归档回执共用一份）：`init_url` 由中心对外地址派生。
@@ -121,6 +154,9 @@ fn gateway_instance_view(
         state.config.public_url.trim_end_matches('/'),
         gateway.gateway_id
     );
+    // 先算派生值再 move 字段（借用在这里结束）。
+    let reachability = gateway_reachability(&gateway).to_string();
+    let last_seen_at = gateway.last_seen_at.clone();
     AdminGatewayInstanceView {
         gateway_id: gateway.gateway_id,
         instance_id: gateway.instance_id,
@@ -131,6 +167,8 @@ fn gateway_instance_view(
         initialized_at: gateway.initialized_at,
         init_url,
         archived_at: gateway.archived_at,
+        quarantined_at: gateway.quarantined_at,
+        quarantine_reason: gateway.quarantine_reason,
         customer_id: binding.map(|binding| binding.customer_id.clone()),
         binding_status: binding.map(|binding| binding.status.clone()),
         binding_revision: binding.map(|binding| binding.revision),
@@ -141,6 +179,8 @@ fn gateway_instance_view(
         applied_at: binding.and_then(|binding| binding.applied_at.clone()),
         binding_last_error: binding.and_then(|binding| binding.last_error.clone()),
         reported_tenant_id: binding.and_then(|binding| binding.reported_tenant_id.clone()),
+        last_seen_at,
+        reachability,
     }
 }
 
@@ -156,6 +196,25 @@ pub struct IncludeArchivedQuery {
 pub struct SetGatewayArchivedRequest {
     /// `true` = 归档（默认视图不再显示这台网关）；`false` = 取消归档。
     pub archived: bool,
+}
+
+/// 隔离 / 解除隔离的请求体（`POST /api/v1/admin/gateways/{gateway_id}/quarantine`）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetGatewayQuarantineRequest {
+    /// `true` = 隔离（中心不再向它发起任何下发）；`false` = 解除。
+    pub quarantined: bool,
+    /// 隔离原因（可选，写进列表/详情页当交接说明）。解除时忽略并清空。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// 隔离原因的长度上限：页面是一行说明，不是工单正文。
+const QUARANTINE_REASON_MAX_CHARS: usize = 200;
+
+/// 这台网关此刻是否被隔离（下发闸门的统一判定，别在各处重复 `quarantined_at.is_some()`）。
+pub(super) fn gateway_is_quarantined(stored: &StoredGateway) -> bool {
+    stored.quarantined_at.is_some()
 }
 
 /// 注册 Token 管理视图：只公开状态/限量/有效期，不暴露 token_hash。
@@ -700,6 +759,203 @@ pub async fn admin_set_gateway_archived(
         }))
         .into_response(),
     }
+}
+
+/// 隔离 / 解除隔离一台网关（`POST /api/v1/admin/gateways/{gateway_id}/quarantine`）。
+///
+/// 隔离是**运维闸门**，与归档正交：归档是「从日常视图里收起来」，隔离是「别碰它」。隔离后中心
+/// 不再向它发起任何下发（建计划拿它当目标被拒、网关拉不到计划、控制命令不再入队），但状态上报与
+/// 所有只读查询（列表 / 详情 / 历史 / 回执）照常。
+///
+/// 与归档的两处刻意不同：
+/// 1. **对在线网关同样合法** —— 常见场景是「这台机器先别再被升级 / 重启了」，而它正是在线；
+/// 2. **不自动解除** —— 隔离是人的决定，不能因为网关重连就被抹掉（归档是「回来了就回到正常」）。
+pub async fn admin_set_gateway_quarantined(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    client: PeerConnectInfo,
+    Path(gateway_id): Path<String>,
+    ApiJson(request): ApiJson<SetGatewayQuarantineRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let gateway_id = gateway_id.trim().to_string();
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(reason) = reason {
+        if reason.chars().count() > QUARANTINE_REASON_MAX_CHARS {
+            return super::error::ApiError::bad_request(
+                super::codes::INVALID_REQUEST_BODY,
+                format!("reason must be at most {QUARANTINE_REASON_MAX_CHARS} characters"),
+            )
+            .into_response();
+        }
+    }
+    let stored = match state.store.get_gateway(&gateway_id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return super::error::ApiError::not_found(
+                super::codes::GATEWAY_NOT_FOUND,
+                format!("unknown gateway {gateway_id}"),
+            )
+            .into_response();
+        }
+        Err(err) => {
+            return super::error::internal_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                super::codes::GATEWAY_LOAD_FAILED,
+                "failed to load gateway",
+                err.display_chain(),
+            );
+        }
+    };
+    // 重复隔离不刷新时刻（幂等，便于审计「从什么时候开始被隔离的」），但允许更新原因；
+    // 解除隔离时把原因一并清掉，否则页面会显示「已解除但还挂着旧原因」。
+    let quarantined_at = if request.quarantined {
+        stored
+            .quarantined_at
+            .clone()
+            .or_else(|| Some(DateTime::now()))
+    } else {
+        None
+    };
+    let reason = if request.quarantined {
+        reason.map(str::to_string)
+    } else {
+        None
+    };
+    match state
+        .store
+        .set_gateway_quarantined(&gateway_id, quarantined_at.clone(), reason.clone())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return super::error::ApiError::not_found(
+                super::codes::GATEWAY_NOT_FOUND,
+                format!("unknown gateway {gateway_id}"),
+            )
+            .into_response();
+        }
+        Err(err) => {
+            return super::error::internal_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                super::codes::GATEWAY_QUARANTINE_FAILED,
+                "failed to quarantine gateway",
+                err.display_chain(),
+            );
+        }
+    }
+    log::info!(
+        "event=GatewayQuarantineChanged gateway_id={} quarantined={} reason={}",
+        gateway_id,
+        quarantined_at.is_some(),
+        reason.as_deref().unwrap_or("")
+    );
+    // 把「已批准 / 滚动中」计划里它还没下发的条目收尾：否则本轮阶段永远等不到它，计划卡在 rolling。
+    // 只告警不把整个隔离请求打成失败 —— 标记已经落库，条目收尾失败可以下一轮人工处理。
+    if quarantined_at.is_some() {
+        match settle_pending_entries_after_quarantine(&state, &gateway_id).await {
+            Ok(0) => {}
+            Ok(count) => log::info!(
+                "event=GatewayQuarantineSettledEntries gateway_id={} plans={count}",
+                gateway_id
+            ),
+            Err(err) => log::warn!(
+                "event=GatewayQuarantineSettleEntriesFailed gateway_id={} error={err}",
+                gateway_id
+            ),
+        }
+    }
+    // 回执带上这台实例的最新视图（页面据此就地显示「已隔离 / 解除隔离」）。
+    match state.store.get_gateway(&gateway_id).await {
+        Ok(Some(stored)) => {
+            let binding = match state.store.get_customer_binding(&stored.gateway_id).await {
+                Ok(binding) => binding,
+                Err(err) => {
+                    log::warn!("load customer binding failed: {}", err.display_chain());
+                    None
+                }
+            };
+            Json(gateway_instance_view(&state, stored, binding.as_ref())).into_response()
+        }
+        _ => Json(serde_json::json!({
+            "gateway_id": gateway_id,
+            "quarantined_at": quarantined_at,
+            "quarantine_reason": reason,
+        }))
+        .into_response(),
+    }
+}
+
+/// 目标里处于**隔离**的网关（去重、保序）：建计划 / 补跑共用同一道闸门。
+///
+/// 隔离就是「别碰它」：不能让新计划（或补跑计划）把一台已隔离的网关重新拉进下发队列。
+fn quarantined_targets<'a>(
+    gateways: &[StoredGateway],
+    target_ids: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let quarantined: std::collections::HashSet<&str> = gateways
+        .iter()
+        .filter(|gateway| gateway_is_quarantined(gateway))
+        .map(|gateway| gateway.gateway_id.as_str())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut hits = Vec::new();
+    for target_id in target_ids {
+        if quarantined.contains(target_id) && seen.insert(target_id) {
+            hits.push(target_id.to_string());
+        }
+    }
+    hits
+}
+
+/// 隔离时把该网关在**进行中计划**里还没下发的条目显式了结（成功返回改动过的计划数）。
+///
+/// 不这么做的话：条目停在 `pending` → 当前阶段永远「不 settled」→ 计划卡在 `rolling`，
+/// 谁也推不动。落 `failed`（而不是造一个新状态）是因为推进 / 重试的口径在共享 crate
+/// `wist-release::plan` 里只认 `succeeded` / `failed`；`detail` 写清「被隔离跳过」，
+/// 处置方式与普通失败一致（解除隔离后在计划页点「重试」补跑）。
+///
+/// 只动 `pending`：`dispatched` 已经网关取走，可能在跑，不改写它的结局。
+async fn settle_pending_entries_after_quarantine(
+    state: &ApiState,
+    gateway_id: &str,
+) -> Result<usize, String> {
+    let plans = state
+        .store
+        .list_upgrade_plans()
+        .await
+        .map_err(|err| format!("failed to list upgrade plans: {err}"))?;
+    let mut touched = 0;
+    for mut plan in plans {
+        if !matches!(plan.status.as_str(), "draft" | "rolling") {
+            continue;
+        }
+        let mut changed = false;
+        for entry in plan.entries.iter_mut() {
+            if entry.gateway_id == gateway_id && entry.status == "pending" {
+                entry.status = "failed".to_string();
+                entry.detail = "已隔离：本次未下发（解除隔离后可在计划页「重试」补跑）".to_string();
+                entry.updated_at = DateTime::now();
+                changed = true;
+            }
+        }
+        if changed {
+            state
+                .store
+                .save_upgrade_plan(&plan)
+                .await
+                .map_err(|err| format!("failed to save rollout plan {}: {err}", plan.plan_id))?;
+            touched += 1;
+        }
+    }
+    Ok(touched)
 }
 
 /// 版本发布请求体：**来源**（本机绝对路径 或 https URL；中心读进本地/对象存储镜像）。
@@ -1910,6 +2166,15 @@ pub async fn admin_bind_gateway_customer(
             );
         }
     };
+    // 隔离闸门：绑定最终是一次 `bind-tenant` 命令下发，隔离中的网关不接任何下发。
+    // （解除隔离后再绑：中间不落一个「中心说绑了、网关没收到」的假一致状态。）
+    if gateway_is_quarantined(&gateway) {
+        return super::error::ApiError::conflict(
+            super::codes::GATEWAY_QUARANTINED,
+            format!("gateway {gateway_id} is quarantined; lift the quarantine before binding"),
+        )
+        .into_response();
+    }
     let binding = match state
         .store
         .bind_gateway_customer(
@@ -2221,11 +2486,8 @@ pub async fn admin_create_upgrade_plan(
         Err(error) => return error.into_response(),
     };
     // 目标存在性校验：与网关同款 —— 物化到不存在的网关只会静默落库、永不命中。
-    let known = match state.store.list_gateways().await {
-        Ok(gateways) => gateways
-            .into_iter()
-            .map(|gateway| gateway.gateway_id)
-            .collect::<std::collections::HashSet<_>>(),
+    let gateways = match state.store.list_gateways().await {
+        Ok(gateways) => gateways,
         Err(err) => {
             return super::error::internal_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2235,6 +2497,10 @@ pub async fn admin_create_upgrade_plan(
             );
         }
     };
+    let known = gateways
+        .iter()
+        .map(|gateway| gateway.gateway_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
     let unknown: Vec<&str> = record
         .entries
         .iter()
@@ -2245,6 +2511,21 @@ pub async fn admin_create_upgrade_plan(
         return super::error::ApiError::bad_request(
             super::codes::UNKNOWN_TARGETS,
             format!("unknown target(s): {}", unknown.join(", ")),
+        )
+        .into_response();
+    }
+    // 隔离闸门：隔离的网关不进下发队列（与「执行命令」同一道口子）。
+    let quarantined = quarantined_targets(
+        &gateways,
+        record.entries.iter().map(|entry| entry.gateway_id.as_str()),
+    );
+    if !quarantined.is_empty() {
+        return super::error::ApiError::conflict(
+            super::codes::GATEWAY_QUARANTINED,
+            format!(
+                "quarantined target(s): {}（隔离中的网关不参与下发，先解除隔离）",
+                quarantined.join(", ")
+            ),
         )
         .into_response();
     }
@@ -2657,11 +2938,8 @@ pub async fn admin_retry_upgrade_plan(
         .into_response();
     }
     // 目标存在性校验：与建计划同款 —— 物化到不存在的网关只会永不命中，把补跑计划挂在滚动里等不到了结。
-    let known = match state.store.list_gateways().await {
-        Ok(gateways) => gateways
-            .into_iter()
-            .map(|gateway| gateway.gateway_id)
-            .collect::<std::collections::HashSet<_>>(),
+    let gateways = match state.store.list_gateways().await {
+        Ok(gateways) => gateways,
         Err(err) => {
             return super::error::internal_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2671,6 +2949,10 @@ pub async fn admin_retry_upgrade_plan(
             );
         }
     };
+    let known = gateways
+        .iter()
+        .map(|gateway| gateway.gateway_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
     let unknown: Vec<&str> = failed
         .iter()
         .map(String::as_str)
@@ -2680,6 +2962,18 @@ pub async fn admin_retry_upgrade_plan(
         return super::error::ApiError::bad_request(
             super::codes::UNKNOWN_TARGETS,
             format!("unknown target(s): {}", unknown.join(", ")),
+        )
+        .into_response();
+    }
+    // 隔离闸门：补跑也是下发，隔离的不带。
+    let quarantined = quarantined_targets(&gateways, failed.iter().map(String::as_str));
+    if !quarantined.is_empty() {
+        return super::error::ApiError::conflict(
+            super::codes::GATEWAY_QUARANTINED,
+            format!(
+                "quarantined target(s): {}（隔离中的网关不参与下发，先解除隔离）",
+                quarantined.join(", ")
+            ),
         )
         .into_response();
     }
@@ -4274,6 +4568,83 @@ mod tests {
         }
     }
 
+    /// 可达性是**三值**：`never_reported` / `offline` / `online`。
+    ///
+    /// 状态接口只返回上报过的网关、且只有 online/offline 两值 —— 「从未上报」只能靠「不在列表里」
+    /// 去猜，而这个缺席还会被归档过滤筛掉，和其他原因混在一起。实例视图把三值显式给出来。
+    #[tokio::test]
+    async fn instance_view_distinguishes_never_reported_from_offline() {
+        let state = rollout_state(3);
+        for (gateway_id, last_seen) in [
+            ("gw-001", DateTime::now()),
+            (
+                "gw-002",
+                DateTime::from_rfc3339("2020-01-01T00:00:00Z").expect("ts"),
+            ),
+        ] {
+            state
+                .store
+                .upsert_gateway_status(&crate::infra::GatewayStatusUpdate {
+                    gateway_id: gateway_id.to_string(),
+                    instance_id: format!("inst-{gateway_id}"),
+                    version: "0.6.0".to_string(),
+                    gops_version: None,
+                    gx_version: None,
+                    gwlinkd_version: None,
+                    status: "online".to_string(),
+                    health: "healthy".to_string(),
+                    memory_bytes: None,
+                    cpu_percent: None,
+                    public_base_url: None,
+                    last_seen_at: last_seen,
+                    uptime_seconds: None,
+                    agent_count: None,
+                    online_agents: None,
+                    offline_agents: None,
+                    last_seen_lag_seconds: None,
+                    store_bytes: None,
+                    ingest_accepted_total: None,
+                    ingest_rejected_total: None,
+                    last_ingest_at: None,
+                    memory_total_bytes: None,
+                    load_1m: None,
+                    load_5m: None,
+                    load_15m: None,
+                    disk_usage_percent: None,
+                    disk_total_bytes: None,
+                    disk_available_bytes: None,
+                })
+                .await
+                .expect("status");
+        }
+        let app = super::super::router_for(state.clone());
+
+        let (status, list) = get_json(&app, "/api/v1/admin/gateways/instances").await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = list.as_array().expect("list");
+        let reachability = |gateway_id: &str| {
+            entries
+                .iter()
+                .find(|item| item["gateway_id"] == gateway_id)
+                .unwrap_or_else(|| panic!("missing {gateway_id}"))["reachability"]
+                .as_str()
+                .expect("reachability")
+                .to_string()
+        };
+        assert_eq!(reachability("gw-001"), "online");
+        assert_eq!(reachability("gw-002"), "offline");
+        assert_eq!(
+            reachability("gw-003"),
+            "never_reported",
+            "从未上报必须与掉线分开"
+        );
+        let never = entries
+            .iter()
+            .find(|item| item["gateway_id"] == "gw-003")
+            .expect("gw-003");
+        assert!(never["last_seen_at"].is_null());
+    }
+
     /// 从实例 / 态势列表里取 gateway_id（顺序按响应原样，用来断言可见集合）。
     fn gateway_ids(list: &serde_json::Value) -> Vec<String> {
         list.as_array()
@@ -4281,6 +4652,125 @@ mod tests {
             .iter()
             .map(|item| item["gateway_id"].as_str().unwrap_or_default().to_string())
             .collect()
+    }
+
+    /// 隔离是**下发闸门**，不是隐藏：
+    /// 1. 隔离后不能把它当计划目标（409），但实例/态势/详情照常可读（含 quarantine_reason）；
+    /// 2. 它已批准在滚动中的计划里，`pending` 条目被收尾成 `failed`（否则阶段永远不 settled）；
+    /// 3. 解除隔离后一切照旧（隔离不自动解除，只有显式请求才会清）。
+    #[tokio::test]
+    async fn quarantine_blocks_dispatch_but_keeps_reads() {
+        let state = rollout_state(2);
+        let app = super::super::router_for(state.clone());
+
+        // 隔离一台**在线**网关也合法（与归档不同：不需要先掉线）。
+        let (status, view) = post_json(
+            &app,
+            "/api/v1/admin/gateways/gw-001/quarantine",
+            serde_json::json!({ "quarantined": true, "reason": "客户要求暂停升级" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            view["quarantined_at"].is_string(),
+            "回执要带隔离时刻：{view}"
+        );
+        assert_eq!(view["quarantine_reason"], "客户要求暂停升级");
+
+        // 读照常：实例列表里有它，且带上隔离信息。
+        let (_, list) = get_json(&app, "/api/v1/admin/gateways/instances").await;
+        assert_eq!(
+            gateway_ids(&list),
+            vec!["gw-001".to_string(), "gw-002".to_string()],
+            "隔离不是隐藏"
+        );
+        assert!(list[0]["quarantined_at"].is_string());
+
+        // 下发闸门：拿它建计划 → 409。
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans",
+            create_body(&["gw-001"], 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "隔离目标不能建计划：{body}");
+        assert_eq!(body["error"]["code"], "gateway_quarantined");
+
+        // 不带它就能建。
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans",
+            create_body(&["gw-002"], 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // 解除隔离 → 时刻与原因一起清；又能建计划了。
+        let (status, view) = post_json(
+            &app,
+            "/api/v1/admin/gateways/gw-001/quarantine",
+            serde_json::json!({ "quarantined": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(view["quarantined_at"].is_null());
+        assert!(view["quarantine_reason"].is_null());
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans",
+            create_body(&["gw-001"], 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // 未知网关 → 404。
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/gateways/gw-404/quarantine",
+            serde_json::json!({ "quarantined": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// 隔离**之后**才建定的计划窗口：滚动中计划里属于它的 `pending` 条目要被收尾，
+    /// 否则当前阶段永远等不到它，推进被「not settled」挡住。
+    #[tokio::test]
+    async fn quarantining_settles_pending_entries_of_a_rolling_plan() {
+        let (_state, app, plan_id) = create_plan(2, 1).await;
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/approve",
+            serde_json::json!({ "plan_id": plan_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/gateways/gw-002/quarantine",
+            serde_json::json!({ "quarantined": true, "reason": "客户要求暂停升级" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, detail) = get_json(&app, &format!("/api/v1/admin/rollout-plans/{plan_id}")).await;
+        let entries = detail["entries"].as_array().expect("entries");
+        let gw2 = entries
+            .iter()
+            .find(|entry| entry["target_id"] == "gw-002")
+            .expect("gw-002 entry");
+        assert_eq!(gw2["status"], "failed", "隔离的 pending 条目要收尾：{gw2}");
+        assert!(
+            gw2["detail"].as_str().unwrap_or_default().contains("隔离"),
+            "detail 要说清是被隔离跳过：{gw2}"
+        );
+        // gw-001 没被隔离：条目保持 pending（等网关拉走）。
+        let gw1 = entries
+            .iter()
+            .find(|entry| entry["target_id"] == "gw-001")
+            .expect("gw-001 entry");
+        assert_eq!(gw1["status"], "pending");
     }
 
     /// 重试 = **重派补跑计划**：只带失败目标、新 `plan_id`、单阶段直接放行；原计划原样留作历史。

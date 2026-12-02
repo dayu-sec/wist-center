@@ -363,26 +363,41 @@ pub async fn get_gateway_upgrade_plan(
     }
 }
 
+/// 「没有要执行的计划」的标准回应：隔离与「真的没计划」走同一个形状，网关不需要知道区别。
+fn no_upgrade_plan(gateway_id: &str) -> GatewayUpgradePlan {
+    GatewayUpgradePlan {
+        gateway_id: gateway_id.to_string(),
+        has_plan: false,
+        plan_id: None,
+        component: None,
+        to_version: None,
+        artifact_url: None,
+        action: None,
+        artifact_sha256: None,
+        artifacts: Vec::new(),
+        activate: None,
+    }
+}
+
 async fn upgrade_plan_for(
     state: &ApiState,
     gateway_id: &str,
     platform: Option<&str>,
 ) -> Result<GatewayUpgradePlan, String> {
+    // 隔离闸门：隔离期间一律当「没有计划」—— 包括计划在隔离**之前**就建好、已批准的情况。
+    // 建计划时会拒隔离目标，但「先计划后隔离」的窗口只能在这里拦；条目已在隔离时收尾（见
+    // `admin_ops::settle_pending_entries_after_quarantine`），这里再拿不到计划也不会漏派。
+    match state.store.get_gateway(gateway_id).await {
+        Ok(Some(stored)) if stored.quarantined_at.is_some() => {
+            return Ok(no_upgrade_plan(gateway_id));
+        }
+        Ok(_) => {}
+        Err(err) => return Err(format!("failed to load gateway {gateway_id}: {err}")),
+    }
     // 该网关此刻该执行的计划：`rolling` 且它落在 `current_phase` 阶段内（阶段由服务端切，
     // 中心与网关同一套口径，见 `super::rollout`）。
     let Some((plan, _phase)) = rollout::active_plan_for_gateway(state, gateway_id).await? else {
-        return Ok(GatewayUpgradePlan {
-            gateway_id: gateway_id.to_string(),
-            has_plan: false,
-            plan_id: None,
-            component: None,
-            to_version: None,
-            artifact_url: None,
-            action: None,
-            artifact_sha256: None,
-            artifacts: Vec::new(),
-            activate: None,
-        });
+        return Ok(no_upgrade_plan(gateway_id));
     };
     // 现模型的 `GatewayUpgradePlan` 只承载**单组件**目标；多组件计划这里取第一个
     // （要精确到组件，需把 `GatewayUpgradePlan` 扩成列表，届时同步发 `wist-control`）。
@@ -1153,10 +1168,11 @@ pub async fn renew_gateway_credential(
     };
     let updated = state
         .store
-        .update_gateway_credential(
+        .rotate_gateway_credential(
             &input.gateway_id,
             &issued.fingerprint_sha256_hex,
             Some(issued.not_after.clone()),
+            Some(credential_grace_until()),
         )
         .await
         .unwrap_or(false);
@@ -1238,16 +1254,40 @@ pub(super) async fn authorize_gateway_certificate(
             ));
         }
     };
-    // 登记在册的凭据指纹必须与出示证书一致：轮换 / 吊销后旧证书立即失效。
-    if !wist_auth::constant_time_eq(
-        gateway.credential_token_hash.as_bytes(),
-        identity.fingerprint_sha256.as_bytes(),
-    ) {
-        rate_limit::record_auth_failure(state, client_key, GATEWAY_AUTH_SCOPE);
-        return Err(unauthorized_code(super::codes::CERTIFICATE_NOT_REGISTERED));
-    }
+    // 凭据已吊销 / 过期就不再接受 **任何** 证书（含宽限里的上一份）：
+    // 否则「吊销」会被宽限分支绕回去。
     if gateway.credential_status != StoredGatewayCredentialStatus::Active {
         return Err(unauthorized_code(super::codes::CERTIFICATE_NOT_ACTIVE));
+    }
+    // 登记在册的凭据指纹必须与出示证书一致。
+    //
+    // 但续期有先后：中心已换证、网关的客户端可能还是上一份（重建慢半拍 / 只重建了部分持有者，
+    // 2026-11-16 现场）。所以**上一份**证书在宽限窗口内仍然接受；过了窗口或已吊销则彻底失效。
+    let presented = identity.fingerprint_sha256.as_bytes();
+    let presented_is_current =
+        wist_auth::constant_time_eq(gateway.credential_token_hash.as_bytes(), presented);
+    if !presented_is_current {
+        let within_grace = !gateway.previous_credential_token_hash.is_empty()
+            && gateway
+                .previous_credential_valid_until
+                .as_deref()
+                .is_some_and(|until| !credential_is_expired(until))
+            && wist_auth::constant_time_eq(
+                gateway.previous_credential_token_hash.as_bytes(),
+                presented,
+            );
+        if !within_grace {
+            rate_limit::record_auth_failure(state, client_key, GATEWAY_AUTH_SCOPE);
+            return Err(unauthorized_code(super::codes::CERTIFICATE_NOT_REGISTERED));
+        }
+        // 宽限路径：证书有效期已由 TLS 层校过，这里不再拿**新**凭据的到期时刻判旧证书。
+        log::info!(
+            "event=GatewayCertificateWithinGrace gateway_id={} serial={}",
+            gateway_id,
+            identity.serial_hex
+        );
+        rate_limit::clear_auth_failures(state, client_key, GATEWAY_AUTH_SCOPE);
+        return Ok(gateway);
     }
     if let Some(expires_at) = &gateway.credential_expires_at
         && credential_is_expired(expires_at)
@@ -1263,6 +1303,17 @@ fn unauthorized_code(code: &'static str) -> Response {
     super::error::ApiError::unauthorized(code, format!("gateway identity rejected: {code}"))
         .with_no_store()
         .into_response()
+}
+
+/// 换证后的宽限窗口：旧客户端证书还能用多久。
+///
+/// 取值理由：要覆盖的是「续期成功后，网关客户端重建 / 下一次请求」的几十秒到几分钟，
+/// 不是让人长期继续用旧证书 —— 1 小时足够容错，又不会把撤销窗口拉得太长。
+const CREDENTIAL_GRACE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
+/// 宽限截止时刻（RFC3339）。
+fn credential_grace_until() -> String {
+    (chrono::Utc::now() + CREDENTIAL_GRACE).to_rfc3339()
 }
 
 fn credential_is_expired(expires_at: &str) -> bool {
@@ -1867,6 +1918,65 @@ mod tests {
                     .body(Body::from(status_payload("gw-001")))
                     .expect("request"),
                 client_identity("gw-002", TEST_FINGERPRINT),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// 续期后的宽限期：**上一份**证书在窗口内仍可上报（中心已换证、客户端重建慢半拍的窗口）。
+    #[tokio::test]
+    async fn accepts_the_previous_certificate_within_the_grace_window() {
+        let state = test_state();
+        // 刚轮换：当前 = OTHER，上一份 = TEST，窗口内。
+        state
+            .store
+            .rotate_gateway_credential(
+                "gw-001",
+                OTHER_FINGERPRINT,
+                Some(TEST_EXPIRES_AT.to_string()),
+                Some("2099-01-01T00:00:00+00:00".to_string()),
+            )
+            .await
+            .expect("rotate");
+        let response = super::super::router_for(state)
+            .oneshot(with_identity(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/gateway/status")
+                    .header("content-type", "application/json")
+                    .body(Body::from(status_payload("gw-001")))
+                    .expect("request"),
+                client_identity("gw-001", TEST_FINGERPRINT),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "宽限窗口内旧证书应可用");
+    }
+
+    /// 窗口过则彻底失效：否则「作废旧证书」就没有意义了。
+    #[tokio::test]
+    async fn rejects_the_previous_certificate_after_the_grace_window() {
+        let state = test_state();
+        state
+            .store
+            .rotate_gateway_credential(
+                "gw-001",
+                OTHER_FINGERPRINT,
+                Some(TEST_EXPIRES_AT.to_string()),
+                Some("2000-01-01T00:00:00+00:00".to_string()),
+            )
+            .await
+            .expect("rotate");
+        let response = super::super::router_for(state)
+            .oneshot(with_identity(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/gateway/status")
+                    .header("content-type", "application/json")
+                    .body(Body::from(status_payload("gw-001")))
+                    .expect("request"),
+                client_identity("gw-001", TEST_FINGERPRINT),
             ))
             .await
             .expect("response");
@@ -3720,14 +3830,25 @@ mod tests {
         assert!(renewed.instance_id.is_none());
         assert!(renewed.not_after.is_some());
 
-        // 旧证书指纹立即失效 → 401；新登记指纹 → 200。
-        let new_fingerprint = store
+        // 轮换后：旧指纹退成「上一份」，**在宽限窗口内**仍可上报（客户端重建慢半拍），
+        // 新指纹立即可用；窗口过期则由 `rejects_the_previous_certificate_after_the_grace_window`
+        // 担保彻底失效。
+        let rotated = store
             .get_gateway("gw-001")
             .await
             .expect("get")
-            .expect("registered")
-            .credential_token_hash;
-        assert_ne!(new_fingerprint, old_fingerprint);
+            .expect("registered");
+        assert_ne!(rotated.credential_token_hash, old_fingerprint);
+        assert_eq!(rotated.previous_credential_token_hash, old_fingerprint);
+        let grace_until = rotated
+            .previous_credential_valid_until
+            .as_deref()
+            .expect("宽限截止时间已落库");
+        let grace_until = chrono::DateTime::parse_from_rfc3339(grace_until).expect("rfc3339");
+        assert!(
+            grace_until > chrono::Utc::now(),
+            "宽限截止时间应在未来: {grace_until}"
+        );
 
         let response = app
             .clone()
@@ -3742,7 +3863,11 @@ mod tests {
             ))
             .await
             .expect("response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "宽限窗口内的旧证书不应被直接拒（否则续期与客户端重建之间的空窗就取不到包）"
+        );
 
         let response = app
             .oneshot(with_identity(
@@ -3752,7 +3877,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(status_payload("gw-001")))
                     .expect("request"),
-                client_identity("gw-001", &new_fingerprint),
+                client_identity("gw-001", &rotated.credential_token_hash),
             ))
             .await
             .expect("response");

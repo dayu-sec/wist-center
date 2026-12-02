@@ -5,6 +5,33 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.38.0-alpha] - 2026-12-02
+
+### 新增
+
+- **网关实例「隔离」**（`POST /api/v1/admin/gateways/{gateway_id}/quarantine`，body
+  `{ "quarantined": true|false, "reason"?: string }`）：隔离 = 中心不再向它发起任何下发 ——
+  发布计划目标（建计划 / 重派，`409 gateway_quarantined`）、命令派发与单机动作
+  （重启 / 体检 / 刷新 / 调查 / wparse 发布）、绑定客户都拒；网关拉计划一律当"没有计划"、
+  轮询命令返回 `204`。状态上报与只读查询照常。**对在线网关同样合法**，且**不会**因重连自动解除。
+- 隔离时把进行中计划里它尚未下发的 `pending` 条目标成 `failed`（`detail` 写明"已隔离"）——
+  不收尾的话当前阶段永远不 settled，计划会卡在 `rolling`。
+- 实例视图新增 `reachability`（`online` / `offline` / `never_reported`）与 `last_seen_at`：
+  「从未上报」与「掉线」在接口层面分开，派生在服务端（90s 窗口）。
+- 新增设计文档 `docs/design/gateway-instance-states.md`：把实例状态拆成 1 个阶段、2 个开关、2 个读值。
+
+### 变更（契约）
+
+- **生命周期状态 `Running` 改名 `Linked`、移除 `Failed`**（`wist-control` 0.25）：
+  `Linked` = 已接入并在上报（首次上报置位、永不回退），旧名容易被读成"正在运行"；
+  `Failed` 自始至终没有写入方。读取兼容旧库值 `Running`，旧值 `Failed` 归一到 `Provisioned`，
+  下一次状态上报即改写为新值；旧网关无需升级（不消费该字段）。
+
+### 升级注意
+
+- 依赖 `wist-control` 0.25+。
+- `gateways` 新增列（`quarantined_at` / `quarantine_reason`）在启动时幂等补齐，无需手工迁移。
+
 ## [0.37.0-alpha] - 2026-11-15
 
 ### 新增

@@ -324,6 +324,8 @@ All require the admin Bearer token:
 | `GET` | `/api/v1/admin/gateways/:gateway_id/config` |
 | `POST` | `/api/v1/admin/gateways/bind` |
 | `POST` | `/api/v1/admin/gateways/:gateway_id/wp-ins-id:release`（仅已归档网关；释放实例号） |
+| `POST` | `/api/v1/admin/gateways/:gateway_id/archive`（归档 / 取消归档；只允许归档离线网关） |
+| `POST` | `/api/v1/admin/gateways/:gateway_id/quarantine`（隔离 / 解除隔离；隔离后不再向它下发计划 / 命令） |
 | `POST` | `/api/v1/admin/policies/global` |
 | `POST` / `GET` | `/api/v1/admin/commands` |
 | `POST` | `/api/v1/admin/commands/:command_id/dispatch` |
@@ -419,6 +421,11 @@ examples/    # example wist-center.toml configs
 HTTP contract types (commands, responses, view models) come from
 [`wist-control`](https://github.com/dayu-sec/wist-control); this crate adds the router, the store
 and the handlers on top.
+
+## Design docs
+
+- [`docs/design/gateway-instance-states.md`](docs/design/gateway-instance-states.md) — how a gateway instance's state is modeled: lifecycle stage, reachability, health, quarantine and archive.
+- [`docs/design/gateway-identity-model.md`](docs/design/gateway-identity-model.md) — pending proposal: subject anchor + multiple short-lived credentials.
 
 ## Related repositories
 

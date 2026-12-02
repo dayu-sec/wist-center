@@ -1178,6 +1178,33 @@ async fn dispatch_inner(
         )
         .into_response()
     })?;
+    // 隔离闸门：隔离的网关**不进下发队列**。卡在「真正入队」这一步而不是 create：
+    // create 只是冻结（不碰队列），先冻结、等解除隔离再派发是合理的工作流。
+    let gateways = state
+        .store
+        .list_gateways()
+        .await
+        .map_err(|err| store_error("failed to load gateways", err))?;
+    let quarantined: Vec<&str> = selected
+        .iter()
+        .map(String::as_str)
+        .filter(|gateway_id| {
+            gateways.iter().any(|gateway| {
+                gateway.gateway_id == *gateway_id
+                    && super::admin_ops::gateway_is_quarantined(gateway)
+            })
+        })
+        .collect();
+    if !quarantined.is_empty() {
+        return Err(ApiError::conflict(
+            codes::GATEWAY_QUARANTINED,
+            format!(
+                "quarantined target(s): {}（隔离中的网关不参与下发，先解除隔离）",
+                quarantined.join(", ")
+            ),
+        )
+        .into_response());
+    }
     // 调查：中心铸的 `command_id` 在**派发时**注入——它要一路贯通到报告正文与证据库索引。
     // 不放在 create 的 payload 里：幂等重放比较的是 payload，随机 id 会让重试变成冲突。
     let wire_body = if wire_kind == crate::wparse_proxy::KIND_INVESTIGATE_AGENT {

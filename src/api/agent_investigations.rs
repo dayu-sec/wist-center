@@ -43,7 +43,7 @@ use super::{
     error::ApiError,
     extract::ApiJson,
     rate_limit,
-    wparse_proxy_api::ensure_gateway_exists,
+    wparse_proxy_api::{ensure_gateway_dispatchable, ensure_gateway_exists},
 };
 
 /// Agent 调查任务的可见期：与网关侧同口径（7 天 / 最近 3 条）。
@@ -153,7 +153,7 @@ pub async fn admin_launch_agent_investigation(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    if let Some(response) = ensure_gateway_exists(&state, &gateway_id).await {
+    if let Some(response) = ensure_gateway_dispatchable(&state, &gateway_id).await {
         return response;
     }
     let topic = request.topic.trim();

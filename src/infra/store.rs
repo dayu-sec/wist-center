@@ -509,6 +509,16 @@ pub struct StoredGateway {
     pub credential_status: StoredGatewayCredentialStatus,
     #[serde(default)]
     pub credential_expires_at: Option<String>,
+    /// **上一条**运行期凭据的指纹（轮换时的旧证书）。空串 = 没有可宽限的旧证书。
+    ///
+    /// 为什么留一份：换证是「中心先生效、网关随后才会用新证书」的顺序。老 gwlinkd 的
+    /// 取件/上报客户端可能是按续期前那份证书构造的（2026-11-16 现场），中间这段窗口里它的
+    /// 请求不该被当成人不对而 401。见 [`Store::rotate_gateway_credential`]。
+    #[serde(default)]
+    pub previous_credential_token_hash: String,
+    /// 上一条凭据被接受到的**截止时刻**（RFC3339）。过期后旧证书彻底失效。
+    #[serde(default)]
+    pub previous_credential_valid_until: Option<String>,
     /// 一次性接入券 的 hash（LINK_TOKEN）。**由「生成/轮换」动作签发**
     /// （create 不再签发），init-url 置备成功后清空（消费）；空串 = 无/已消费。
     #[serde(default)]
@@ -587,6 +597,16 @@ pub struct StoredGateway {
     /// 重新上报 online）时自动清空 —— 「回来了就回到正常」，不用人工记得取消归档。
     #[serde(default)]
     pub archived_at: Option<DateTime>,
+    /// **隔离**时刻；`None` = 正常。
+    ///
+    /// 与归档正交：归档是「从日常视图里收起来」，隔离是「别碰它」。被隔离的网关，中心不再向它
+    /// 发起任何下发（发布计划 / 命令 / 全局策略），只读查询与它自己的状态上报照常。
+    /// **不自动解除** —— 隔离是人的决定，不该因为网关重连就被抹掉。
+    #[serde(default)]
+    pub quarantined_at: Option<DateTime>,
+    /// 隔离原因（人写的交接说明，可空）。只在 `quarantined_at` 非空时有意义。
+    #[serde(default)]
+    pub quarantine_reason: Option<String>,
 }
 
 impl StoredGateway {
@@ -602,6 +622,8 @@ impl StoredGateway {
             credential_token_hash,
             credential_status: StoredGatewayCredentialStatus::Active,
             credential_expires_at: expires_at,
+            previous_credential_token_hash: String::new(),
+            previous_credential_valid_until: None,
             link_token_hash: String::new(),
             link_token_expires_at: None,
             version: None,
@@ -634,6 +656,8 @@ impl StoredGateway {
             created_at: None,
             last_seen_at: None,
             archived_at: None,
+            quarantined_at: None,
+            quarantine_reason: None,
         }
     }
 }
@@ -733,6 +757,17 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         archived_at: Option<DateTime>,
     ) -> Result<bool, StoreError>;
 
+    /// 标记 / 解除**隔离**（`None` = 解除）。返回是否命中了这台网关。
+    ///
+    /// 只落时刻与原因，不做删除；下发闸门由调用方（计划 / 命令 / 拉取计划）按它过滤。
+    /// 存储层不判定「该不该隔离」—— 与归档不同，隔离对在线网关同样合法。
+    async fn set_gateway_quarantined(
+        &self,
+        gateway_id: &str,
+        quarantined_at: Option<DateTime>,
+        reason: Option<String>,
+    ) -> Result<bool, StoreError>;
+
     /// 记下/刷新网关的**对外域名**（注册时即落，早于第一拍状态上报）。
     async fn set_gateway_public_base_url(
         &self,
@@ -780,6 +815,18 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         gateway_id: &str,
         token_hash: &str,
         expires_at: Option<String>,
+    ) -> Result<bool, StoreError>;
+    /// **轮换**运行期凭据：当前证书换成新的，同时把旧的记成「上一份」，在
+    /// `previous_valid_until` 之前仍接受。
+    ///
+    /// 与 [`Store::update_gateway_credential`] 的区别就是这一条宽限：注册（首次/重装）直接覆盖，
+    /// 不留旧证书；续期必须留，否则「中心已换证、网关客户端还没跟上」的那几秒会把网关打成 401。
+    async fn rotate_gateway_credential(
+        &self,
+        gateway_id: &str,
+        token_hash: &str,
+        expires_at: Option<String>,
+        previous_valid_until: Option<String>,
     ) -> Result<bool, StoreError>;
     /// 吊销注册 Token（映射模型 GatewayEnrollmentTokenStatus.Revoked）：
     /// 校验归属 gateway_id 后置 status=Revoked + revoked_at；未知 token / 归属不符 → Err。
@@ -1313,8 +1360,35 @@ impl FileStore {
             gateway.credential_token_hash = token_hash.to_string();
             gateway.credential_status = StoredGatewayCredentialStatus::Active;
             gateway.credential_expires_at = expires_at;
+            // 直接覆盖 = 不留旧证书（注册 / 重装路径）。
+            gateway.previous_credential_token_hash = String::new();
+            gateway.previous_credential_valid_until = None;
             // 换证 = 这台网关**又活了一次**（重装后再注册，或在跑的周期性轮换）：归档自动解除，
             // 免得「回来了」的网关继续被默认视图藏着。
+            gateway.archived_at = None;
+            true
+        })
+    }
+
+    /// **轮换**运行期凭据（同步）：旧证书降级成「上一份」，在 `previous_valid_until` 之前仍接受。
+    ///
+    /// 宽限只对**已登记过凭据**的网关有意义：首次登记没有旧证书可留（被忽略）。
+    pub fn rotate_gateway_credential(
+        &self,
+        gateway_id: &str,
+        token_hash: &str,
+        expires_at: Option<String>,
+        previous_valid_until: Option<String>,
+    ) -> Result<bool, StoreError> {
+        self.update(|snapshot| {
+            let Some(gateway) = snapshot.gateways.get_mut(gateway_id) else {
+                return false;
+            };
+            gateway.previous_credential_token_hash = gateway.credential_token_hash.clone();
+            gateway.previous_credential_valid_until = previous_valid_until;
+            gateway.credential_token_hash = token_hash.to_string();
+            gateway.credential_status = StoredGatewayCredentialStatus::Active;
+            gateway.credential_expires_at = expires_at;
             gateway.archived_at = None;
             true
         })
@@ -1331,6 +1405,24 @@ impl FileStore {
                 return false;
             };
             gateway.archived_at = archived_at;
+            true
+        })
+    }
+
+    /// 标记 / 解除隔离（同步，供测试与 trait 委托）。命中返回 `true`；未接入的网关 `false`。
+    pub fn set_gateway_quarantined(
+        &self,
+        gateway_id: &str,
+        quarantined_at: Option<DateTime>,
+        reason: Option<String>,
+    ) -> Result<bool, StoreError> {
+        self.update(|snapshot| {
+            let Some(gateway) = snapshot.gateways.get_mut(gateway_id) else {
+                return false;
+            };
+            gateway.quarantined_at = quarantined_at;
+            // 解除隔离时原因一并清掉，否则页面会显示「已解除但还挂着旧原因」。
+            gateway.quarantine_reason = reason;
             true
         })
     }
@@ -1362,7 +1454,7 @@ impl FileStore {
         })
     }
 
-    /// 生命周期：Provisioned → Initializing（幂等，Running 后不降级），并记录转变事件。
+    /// 生命周期：Provisioned → Initializing（幂等，Linked 后不降级），并记录转变事件。
     pub fn mark_gateway_initializing(&self, gateway_id: &str) -> Result<(), StoreError> {
         let changed: bool = self.update(|snapshot| {
             if let Some(stored) = snapshot.gateways.get_mut(gateway_id)
@@ -2352,10 +2444,10 @@ impl Store for FileStore {
                     if update.status == "online" {
                         stored.archived_at = None;
                     }
-                    // 首次上报 → Running（初始化完成，记录 initialized_at + 转变事件）。
-                    if stored.lifecycle_state != Some(GatewayInstanceLifecycleState::Running) {
+                    // 首次上报 → Linked（初始化完成，记录 initialized_at + 转变事件）。
+                    if stored.lifecycle_state != Some(GatewayInstanceLifecycleState::Linked) {
                         let prev = stored.lifecycle_state;
-                        stored.lifecycle_state = Some(GatewayInstanceLifecycleState::Running);
+                        stored.lifecycle_state = Some(GatewayInstanceLifecycleState::Linked);
                         stored.initialized_at = Some(DateTime::now());
                         return (true, prev);
                     }
@@ -2367,7 +2459,7 @@ impl Store for FileStore {
                 self,
                 &update.gateway_id,
                 from,
-                GatewayInstanceLifecycleState::Running,
+                GatewayInstanceLifecycleState::Linked,
             )?;
         }
         Ok(())
@@ -2401,6 +2493,15 @@ impl Store for FileStore {
         archived_at: Option<DateTime>,
     ) -> Result<bool, StoreError> {
         FileStore::set_gateway_archived(self, gateway_id, archived_at)
+    }
+
+    async fn set_gateway_quarantined(
+        &self,
+        gateway_id: &str,
+        quarantined_at: Option<DateTime>,
+        reason: Option<String>,
+    ) -> Result<bool, StoreError> {
+        FileStore::set_gateway_quarantined(self, gateway_id, quarantined_at, reason)
     }
 
     async fn create_enrollment_token(
@@ -2442,6 +2543,22 @@ impl Store for FileStore {
         expires_at: Option<String>,
     ) -> Result<bool, StoreError> {
         FileStore::update_gateway_credential(self, gateway_id, token_hash, expires_at)
+    }
+
+    async fn rotate_gateway_credential(
+        &self,
+        gateway_id: &str,
+        token_hash: &str,
+        expires_at: Option<String>,
+        previous_valid_until: Option<String>,
+    ) -> Result<bool, StoreError> {
+        FileStore::rotate_gateway_credential(
+            self,
+            gateway_id,
+            token_hash,
+            expires_at,
+            previous_valid_until,
+        )
     }
 
     async fn revoke_enrollment_token(
@@ -3044,6 +3161,78 @@ mod tests {
         assert_eq!(stored.credential_token_hash, "");
 
         let _ = fs::remove_file(path);
+    }
+
+    /// 隔离是运维闸门：只落时刻 + 原因，解除时原因一并清掉；状态上报**不会**自动解除。
+    #[tokio::test]
+    async fn quarantine_is_a_gate_and_is_not_cleared_by_status_reports() {
+        let path = test_store_path();
+        let store = FileStore::new(&path);
+        store
+            .seed(&[GatewayCredentialSeed {
+                gateway_id: "gw-001".to_string(),
+                token: "tok-a".to_string(),
+                expires_at: None,
+            }])
+            .expect("seed");
+
+        assert!(
+            store
+                .set_gateway_quarantined(
+                    "gw-001",
+                    Some(DateTime::now()),
+                    Some("客户要求暂停升级".to_string()),
+                )
+                .expect("quarantine"),
+            "命中已接入的网关"
+        );
+        let stored = store
+            .get_gateway("gw-001")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert!(stored.quarantined_at.is_some());
+        assert_eq!(
+            stored.quarantine_reason.as_deref(),
+            Some("客户要求暂停升级")
+        );
+
+        // 与归档刻意不同：上报 online **不会**自动解除隔离（隔离是人的决定）。
+        store
+            .upsert_gateway_status(&status_update("gw-001", "online"))
+            .await
+            .expect("status online");
+        assert!(
+            store
+                .get_gateway("gw-001")
+                .await
+                .expect("get")
+                .expect("exists")
+                .quarantined_at
+                .is_some(),
+            "重连不该把隔离抹掉"
+        );
+
+        // 解除：时刻与原因一起清（否则页面会显示「已解除但还挂着旧原因」）。
+        assert!(
+            store
+                .set_gateway_quarantined("gw-001", None, None)
+                .expect("lift")
+        );
+        let stored = store
+            .get_gateway("gw-001")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert!(stored.quarantined_at.is_none());
+        assert!(stored.quarantine_reason.is_none());
+
+        // 未接入的网关：没命中（调用方折 404）。
+        assert!(
+            !store
+                .set_gateway_quarantined("gw-404", Some(DateTime::now()), None)
+                .expect("quarantine unknown")
+        );
     }
 
     /// 归档是**标记**：落 `archived_at`、可就地清掉；网关**回来了**（换证注册，或重新上报 online）
