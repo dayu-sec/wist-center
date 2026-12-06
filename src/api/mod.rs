@@ -605,12 +605,12 @@ pub fn router_for(state: ApiState) -> Router {
             "/api/v1/admin/gateways/{gateway_id}/upgrade-script",
             post(install::admin_gateway_upgrade_script),
         )
-        // 管理面：版本发布（wist-agentd / wist-gateway-stack / galaxy-ops / galaxy-flow，镜像外部制品）
+        // 管理面：版本发布（wist-agentd / wist-approve / wist-gateway-stack / galaxy-ops / galaxy-flow，镜像外部制品）
         .route(
             "/api/v1/admin/releases/{component}",
             post(admin_publish_release).get(admin_list_releases),
         )
-        // 管理面：多平台批量录入（galaxy-ops / galaxy-flow 一次覆盖三平台，先全校验再落库）
+        // 管理面：多平台批量录入（wist-agentd / wist-approve / galaxy-ops / galaxy-flow / wist-gwlinkd 一次覆盖三平台，先全校验再落库）
         .route(
             "/api/v1/admin/releases/{component}/batch",
             post(admin_publish_release_batch),

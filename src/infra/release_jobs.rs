@@ -619,9 +619,9 @@ pub(crate) const KNOWLEDGE_COMPONENT: &str = "wist-knowledge";
 /// 多平台组件一次录入的**必需平台集**（一次必须齐备）。`None` = 不受限（单制品组件）。
 pub(crate) fn required_platforms(component: &str) -> Option<&'static [&'static str]> {
     match component {
-        // Agentd / Gops / Gx / gwlinkd：一次录入必须覆盖三平台
+        // Agentd / Approve / Gops / Gx / gwlinkd：一次录入必须覆盖三平台
         // （macOS-ARM + Linux x86_64 / ARM64 的 musl 静态版）。
-        "wist-agentd" | "galaxy-ops" | "galaxy-flow" | "wist-gwlinkd" => Some(&[
+        "wist-agentd" | "wist-approve" | "galaxy-ops" | "galaxy-flow" | "wist-gwlinkd" => Some(&[
             "aarch64-apple-darwin",
             "x86_64-unknown-linux-musl",
             "aarch64-unknown-linux-musl",
@@ -693,6 +693,33 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&tar).expect("gzip");
         encoder.finish().expect("gzip finish")
+    }
+
+    #[test]
+    fn multi_platform_components_require_all_three_platforms() {
+        // 一次录入必须三平台齐备的组件（网关按平台分别托管 / 取件）。
+        // `wist-approve` 与 `wist-agentd` 同口径：网关的「审批终端安装包」也按平台分发。
+        let required = [
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+        ];
+        for component in [
+            "wist-agentd",
+            "wist-approve",
+            "galaxy-ops",
+            "galaxy-flow",
+            "wist-gwlinkd",
+        ] {
+            assert_eq!(
+                required_platforms(component),
+                Some(required.as_slice()),
+                "{component} 必须是三平台组件"
+            );
+        }
+        // 单制品组件不受平台集约束。
+        assert_eq!(required_platforms("wist-gateway-stack"), None);
+        assert_eq!(required_platforms("wist-knowledge"), None);
     }
 
     #[test]

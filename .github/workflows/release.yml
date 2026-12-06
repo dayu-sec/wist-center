@@ -8,9 +8,26 @@ permissions:
   contents: read
 
 jobs:
+  # 0. 发版闸门：与 build-and-test.yml 跑**同一条命令**（fmt / build / test --release --all）。
+  #    tag 推送不触发 build-and-test.yml 的 branch 过滤，所以必须在这里再跑一次；
+  #    缺了它，测试红着也能把镜像与 tarball 发出去。
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo fmt
+        run: cargo fmt --check
+      - name: Cargo build (release)
+        run: cargo build --release --all
+      - name: Cargo test (release)
+        run: cargo test --release --all
+
   # 1a. Linux 二进制（静态 musl）：镜像 job 只依赖这一段，不再等 macOS。
   build-linux:
     name: Build ${{ matrix.target }}
+    needs: [test]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -69,6 +86,7 @@ jobs:
   # 1b. macOS 二进制：只 gate GitHub Release，不阻塞镜像构建。
   build-macos:
     name: Build aarch64-apple-darwin
+    needs: [test]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7

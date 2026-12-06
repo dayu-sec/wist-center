@@ -5,6 +5,26 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.39.0-alpha] - 2026-12-06
+
+### 新增
+
+- **制品发布支持 `wist-approve`**：与 `wist-agentd` 同口径，一次录入三平台
+  （macOS-ARM / Linux x86_64 musl / Linux ARM64 musl）；录入后由中心镜像并提供下载
+  `GET /api/v1/releases/artifact/wist-approve/<version>/<file>`，供各网关的
+  「审批终端安装包」按平台取件。
+- 批量录入对 `wist-approve` 强制三平台齐备；缺失时整体拒绝并点名缺的平台。
+
+### 变更
+
+- 发布（release）工作流新增 **测试闸门**：tag 推送先跑 `cargo fmt --check` /
+  `cargo build --release --all` / `cargo test --release --all`，通过后才构建 tarball 与镜像。
+
+### 测试
+
+- 新增 `wist-approve` 端到端用例：三平台录入、包内 `compat.json` 读取（上游是网关，不阻断
+  中心侧发布）、制品下载字节一致；补充多平台组件清单单测。
+
 ## [0.38.0-alpha] - 2026-12-02
 
 ### 新增

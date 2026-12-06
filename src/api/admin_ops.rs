@@ -979,7 +979,7 @@ pub struct PublishReleaseRequest {
 // 已收进共享 crate `wist-release`，经 `crate::infra::artifact_filename` 转出 —— 本文件直接调它，
 // 不再自留一份（原先这里的副本是抽取时漏删的）。
 
-/// 发布版本：POST /api/v1/admin/releases/:component（wist-agentd / wist-gateway-stack / galaxy-ops / galaxy-flow）。
+/// 发布版本：POST /api/v1/admin/releases/:component（wist-agentd / wist-approve / wist-gateway-stack / galaxy-ops / galaxy-flow）。
 ///
 /// **异步**：这里只做不需要下载的入参校验，随即落一条下载任务并返回 `202 Accepted` +
 /// [`crate::infra::ReleaseJobPayload`]；真正的「取包 → 核对摘要 → 镜像 → 落库」由
@@ -1064,7 +1064,7 @@ pub struct BatchArtifact {
 
 /// 批量录入某组件的多平台制品：POST /api/v1/admin/releases/:component/batch。
 ///
-/// 一次请求覆盖**同一版本**的多个平台（wist-agentd / galaxy-ops / galaxy-flow 必须
+/// 一次请求覆盖**同一版本**的多个平台（wist-agentd / wist-approve / galaxy-ops / galaxy-flow 必须
 /// macOS-ARM / Linux-ARM / Linux-X86 三平台齐备）。所有制品先**下载 + 校验摘要 + 解析身份**，
 /// 任一不合格即整体拒绝（**不落任何记录**）；全部通过后再逐个镜像落库。
 /// 批量录入某组件的多平台制品：POST /api/v1/admin/releases/:component/batch。
@@ -6083,6 +6083,149 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `wist-approve` 与 agentd 同口径：制品名带 `v` 前缀与预发布后缀、包内带 `compat.json`，
+    /// 一次必须录满三平台；录入后中心制品路由能直接下载（网关的「审批终端安装包」按平台取件）。
+    #[tokio::test]
+    async fn batch_publish_records_and_serves_three_platforms_for_approve() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let src_dir = std::env::temp_dir().join(format!("wic-batch-approve-{nanos}"));
+        std::fs::create_dir_all(&src_dir).expect("mkdir");
+        let artifact_dir = std::env::temp_dir().join("wic-artifacts");
+        // 共享制品目录：只清掉本组件，避免上一次测试留下的旧字节让下载断言假绿。
+        let _ = std::fs::remove_dir_all(artifact_dir.join("wist-approve"));
+
+        let version = "v0.59.2-alpha";
+        // 与 wist-approve 仓根的真实 compat.json 同形：上游是网关，不是中心。
+        let compat = br#"{"component":"wist-approve","requires":{"wist-gateway":">=0.57.0"}}"#;
+        let mk = |triple: &str, payload: &[u8]| -> (String, String, Vec<u8>) {
+            let dirname = format!("wist-approve-{version}-{triple}");
+            let bytes = tar_gz_with_entries(&[
+                (&format!("{dirname}/wist-approve"), payload),
+                (&format!("{dirname}/compat.json"), compat),
+            ]);
+            let path = src_dir.join(format!("{dirname}.tar.gz"));
+            std::fs::write(&path, &bytes).expect("write");
+            (
+                path.to_string_lossy().to_string(),
+                crate::infra::sha256_hex_bytes(&bytes),
+                bytes,
+            )
+        };
+        let (macos, macos_sha, macos_bytes) = mk("aarch64-apple-darwin", b"approve-mac");
+        let (linux_x86, lx_sha, _) = mk("x86_64-unknown-linux-musl", b"approve-lx");
+        let (linux_arm, la_sha, _) = mk("aarch64-unknown-linux-musl", b"approve-la");
+
+        let app = super::super::router_for(test_state());
+
+        // 只给两个平台 → 400（缺平台），且不落记录。
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/admin/releases/wist-approve/batch",
+            serde_json::json!({
+                "requested_by": "tester",
+                "artifacts": [
+                    { "artifact_url": macos, "expected_sha256": macos_sha },
+                    { "artifact_url": linux_x86, "expected_sha256": lx_sha },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], super::super::codes::ARTIFACT_INVALID);
+        let detail = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("missing required platforms"),
+            "缺平台拒绝原因应点名缺少的平台：{detail}"
+        );
+        let (_, none_yet) = get_json(&app, "/api/v1/admin/releases/wist-approve").await;
+        assert_eq!(none_yet, serde_json::json!([]));
+
+        // 三平台齐备 → 200：版本保留 `v` 前缀，平台集与 agentd 一致。
+        let (status, package) = post_json(
+            &app,
+            "/api/v1/admin/releases/wist-approve/batch",
+            serde_json::json!({
+                "requested_by": "tester",
+                "artifacts": [
+                    { "artifact_url": macos, "expected_sha256": macos_sha },
+                    { "artifact_url": linux_x86, "expected_sha256": lx_sha },
+                    { "artifact_url": linux_arm, "expected_sha256": la_sha },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(package["version"], version);
+        assert_eq!(package["component"], "wist-approve");
+        assert_eq!(package["compat"]["component"], "wist-approve");
+        let package_artifacts = package["artifacts"].as_array().expect("artifacts");
+        assert_eq!(package_artifacts.len(), 3);
+        let mut platforms: Vec<String> = package_artifacts
+            .iter()
+            .map(|artifact| {
+                artifact["platform"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        platforms.sort();
+        assert_eq!(
+            platforms,
+            vec![
+                "aarch64-apple-darwin",
+                "aarch64-unknown-linux-musl",
+                "x86_64-unknown-linux-musl",
+            ]
+        );
+
+        // 列表读投影：compat 来自包内 manifest；它要求的是网关版本，不应把发布标成阻断。
+        let (_, list) = get_json(&app, "/api/v1/admin/releases/wist-approve").await;
+        let records = list.as_array().expect("list");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["compat"]["component"], "wist-approve");
+        assert_ne!(
+            records[0]["compatibility"]["status"]
+                .as_str()
+                .unwrap_or_default(),
+            "error",
+            "wist-approve 的 compat.json 只要求网关版本，不应把中心侧发布标成阻断"
+        );
+
+        // 下载：中心镜像的那一份（网关按平台从这里取件）。
+        let filename = format!("wist-approve-{version}-aarch64-apple-darwin.tar.gz");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/releases/artifact/wist-approve/{version}/{filename}"
+                    ))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert_eq!(&body[..], &macos_bytes[..]);
+
+        let _ = std::fs::remove_dir_all(src_dir);
+        let _ = std::fs::remove_dir_all(artifact_dir.join("wist-approve"));
+    }
+
     /// 批量录入时若某个制品的**来源文件名**明显是别的组件 → 下载前就整体拒。
     ///
     /// 用**不存在**的本地路径做锯齿：若走到取件步会得到 502（取件失败）；预检在下载前拦下 →
@@ -6391,16 +6534,23 @@ mod tests {
 
     /// 造一个只含单条目的 gzip+tar（顶层目录名 + 一个文件），用于验包身份解析。
     fn tar_gz_with_entry(entry: &str, payload: &[u8]) -> Vec<u8> {
+        tar_gz_with_entries(&[(entry, payload)])
+    }
+
+    /// 多条目 tar.gz（例如制品 + 包内 `compat.json`）：第一个条目仍决定包内顶层目录名。
+    fn tar_gz_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut tar_bytes = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_bytes);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(payload.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, entry, payload)
-                .expect("append tar entry");
+            for &(entry, payload) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, entry, payload)
+                    .expect("append tar entry");
+            }
             builder.finish().expect("finish tar");
         }
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
