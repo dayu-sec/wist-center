@@ -396,6 +396,7 @@ fn validate_target_spec(action: &str, spec: &str) -> Result<(), ApiError> {
         wist_control::ACTION_UPGRADE
             | wist_control::ACTION_PUSH_AGENT_PACKAGE
             | wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE
+            | wist_control::ACTION_PUSH_APPROVER_PACKAGE
             | ACTION_WPARSE_RELEASE
     ) {
         return Ok(());
@@ -1569,6 +1570,18 @@ mod tests {
         assert!(build_plan(&r).is_ok(), "未知动作保持宽容");
     }
 
+    /// 审批终端包下发也是已知动作：目标版本必填（中心按版本反查三平台制品）。
+    #[test]
+    fn push_approver_package_requires_a_target_version() {
+        let mut r = request(&["gw-001"], 1);
+        r.action = wist_control::ACTION_PUSH_APPROVER_PACKAGE.to_string();
+        r.spec = r#"{"targets":[{"component":"wist-approve"}]}"#.to_string();
+        let err = build_plan(&r).expect_err("versionless approver target must be rejected");
+        let message = format!("{err:?}");
+        assert!(message.contains("target_version"), "{message}");
+        assert!(message.contains("wist-approve"), "{message}");
+    }
+
     /// `deadline_at` / `timeout_seconds` 可省（中心不物化执行单元）。
     #[test]
     fn build_plan_allows_omitted_pacing_fields() {
@@ -1616,6 +1629,7 @@ mod tests {
             wist_control::ACTION_UPGRADE,
             wist_control::ACTION_PUSH_AGENT_PACKAGE,
             wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE,
+            wist_control::ACTION_PUSH_APPROVER_PACKAGE,
         ] {
             assert!(gateway_executes(action), "{action} 应由网关执行");
         }

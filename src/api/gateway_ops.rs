@@ -12,8 +12,8 @@ use axum::{
 use axum::http::header;
 
 use wist_control::{
-    ACTION_PUSH_AGENT_PACKAGE, ACTION_PUSH_KNOWLEDGE_PACKAGE, AgentStatusAcceptedReturned,
-    DateTime, DesiredBusinessIdentity, GatewayCredentialBundle,
+    ACTION_PUSH_AGENT_PACKAGE, ACTION_PUSH_APPROVER_PACKAGE, ACTION_PUSH_KNOWLEDGE_PACKAGE,
+    AgentStatusAcceptedReturned, DateTime, DesiredBusinessIdentity, GatewayCredentialBundle,
     GatewayCredentialVerificationResult, GatewayEnrollmentResult, GatewayInitialConfig,
     GatewayInitializationStatus, GatewayInstanceLifecycleState, GatewayStatusAccepted,
     GatewayUpgradePlan, GatewayUpgradeResultAccepted, QueryGatewayInitializationStatus,
@@ -424,9 +424,12 @@ async fn upgrade_plan_for(
         .as_ref()
         .and_then(|record| record.package_sha256.clone())
         .filter(|sha| !sha.trim().is_empty());
-    // ②「Agent 包下发」：带该版本的**全部平台**制品 —— 网关替 **Agent 机队**托管各平台的包
+    // ②「Agent 包下发」/ 审批终端包下发：带该版本的**全部平台**制品 —— 网关替**机队**托管各平台的包
     // （机队平台可能 ≠ 网关自己主机的平台）；① 升级不带（网关本机一个平台，用上面的单值 artifact_url）。
-    let artifacts = if plan.action == ACTION_PUSH_AGENT_PACKAGE {
+    let artifacts = if matches!(
+        plan.action.as_str(),
+        ACTION_PUSH_AGENT_PACKAGE | ACTION_PUSH_APPROVER_PACKAGE
+    ) {
         match &target {
             Some((component, version)) => {
                 resolve_release_artifacts(state, component, version).await
@@ -2816,6 +2819,67 @@ mod tests {
             .create_upgrade_plan(&plan)
             .await
             .expect("store plan");
+    }
+
+    /// 审批终端包下发：`push-approver-package` 与 agent 包同口径，带该版本**全部平台**制品
+    /// （网关替审批人托管三平台；机队平台可能 ≠ 网关本机平台）。
+    #[tokio::test]
+    async fn push_approver_package_plan_carries_all_platform_artifacts() {
+        let digest = "3f9a1c0d5e7b2a6489f0c1d2e3a4b5c6d7e8f9012345678abcdef0123456789";
+        let version = "v0.59.2-alpha";
+        let state = provision_state("link-tok-approver-digest");
+        let platforms = [
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+        ];
+        for platform in platforms {
+            let url = format!(
+                "https://center.example/api/v1/releases/artifact/wist-approve/{version}/wist-approve-{version}-{platform}.tar.gz"
+            );
+            state
+                .store
+                .publish_release("wist-approve", version, &url, Some(digest), Some(platform))
+                .await
+                .expect("publish approve release");
+        }
+        seed_rolling_plan(
+            &state,
+            ACTION_PUSH_APPROVER_PACKAGE,
+            &format!(
+                r#"{{"targets":[{{"component":"wist-approve","target_version":"{version}"}}]}}"#
+            ),
+            "gw-approver",
+        )
+        .await;
+
+        let plan = super::upgrade_plan_for(&state, "gw-approver", Some("aarch64-apple-darwin"))
+            .await
+            .expect("plan");
+        assert_eq!(plan.action.as_deref(), Some(ACTION_PUSH_APPROVER_PACKAGE));
+        assert_eq!(plan.component.as_deref(), Some("wist-approve"));
+        assert_eq!(plan.to_version.as_deref(), Some(version));
+        let got: Vec<(String, String)> = plan
+            .artifacts
+            .iter()
+            .map(|artifact| (artifact.platform.clone(), artifact.artifact_sha256.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("aarch64-apple-darwin".to_string(), digest.to_string()),
+                ("aarch64-unknown-linux-musl".to_string(), digest.to_string()),
+                ("x86_64-unknown-linux-musl".to_string(), digest.to_string()),
+            ],
+            "审批终端包下发应带该版本**全部平台**"
+        );
+        assert!(
+            plan.artifacts
+                .iter()
+                .all(|artifact| artifact.artifact_url.contains(&artifact.platform)),
+            "{:?}",
+            plan.artifacts
+        );
     }
 
     /// 发布 ②：`push-agent-package` 的下发目标带 **action** 与 **摘要**（`artifact_sha256`）；
