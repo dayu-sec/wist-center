@@ -1083,4 +1083,142 @@ mod tests {
         assert_eq!(body["agents"][0]["agent_id"], "agent-1");
         assert_eq!(body["denied"], 0);
     }
+
+    #[tokio::test]
+    async fn open_agents_lists_agents_and_enforces_filters() {
+        // 即使凭据只写了一部分 resources，v0.42 开放面仅按 api 角色鉴权，应返回两台 Agent 且 denied=0。
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent_with(
+            &state,
+            Some(manifest(Some(vec!["disk", "load"]), Some(vec!["disk"]))),
+        )
+        .await;
+        state
+            .store
+            .upsert_agent_status(
+                "gw-001",
+                &[StoredAgent {
+                    investigations: Vec::new(),
+                    agent_id: "agent-2".to_string(),
+                    gateway_id: "gw-001".to_string(),
+                    instance_id: "inst-2".to_string(),
+                    version: "0.31.0".to_string(),
+                    status: "online".to_string(),
+                    health: "healthy".to_string(),
+                    memory_bytes: None,
+                    cpu_percent: None,
+                    admin_latency_ms: None,
+                    last_seen_at: DateTime::now(),
+                    node_id: None,
+                    hostname: Some("host-2".to_string()),
+                    ip_addresses: Some(vec!["en0 192.168.1.6/24".to_string()]),
+                    data_manifest: None,
+                }],
+            )
+            .await
+            .expect("seed second agent");
+
+        // 无筛选：返回 gw-001 下两台 Agent 及运行时与客户绑定字段。
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["denied"], 0);
+        assert_eq!(body["agents"][0]["customer_id"], "cust-a");
+        assert_eq!(body["agents"][0]["usable_topics"], json!(["disk"]));
+        assert_eq!(body["agents"][0]["version"], "0.31.0");
+        assert_eq!(body["agents"][0]["status"], "online");
+        assert_eq!(body["agents"][0]["health"], "healthy");
+
+        // 带 customer_id=cust-a&gateway_id=gw-001 命中两台；未知客户返回 total=0。
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents?customer_id=cust-a&gateway_id=gw-001",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents?customer_id=other-cust",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 0);
+        assert_eq!(body["agents"], json!([]));
+
+        // 缺少 api 角色（仅 read）-> 403 investigation_role_required。
+        let store_path = temp_path("open-agents-read-only");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs() as i64;
+        std::fs::write(
+            &store_path,
+            json!({
+                "revision": 1,
+                "credentials": [{
+                    "credential_id": "cred_read",
+                    "digest": format!("sha256:{}", crate::infra::sha256_hex("wcr_read")),
+                    "subject": "svc-reader",
+                    "roles": ["read"],
+                    "resources": {},
+                    "audience": "wist-center",
+                    "issued_at": now,
+                    "expires_at": now + 3600,
+                    "revision": 1
+                }]
+            })
+            .to_string(),
+        )
+        .expect("write store");
+        let peer =
+            Peer::open(PeerConfig::new("wist-center", store_path).known_roles(["api", "read"]))
+                .expect("peer");
+        let read_state = test_state(CredentialVerifier::new(peer));
+        let (status, body) = send(
+            &read_state,
+            Some("wcr_read"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "investigation_role_required");
+
+        // 未带令牌 -> 401 且响应仍携带开放面 CORS 头。
+        let response = router_for(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/open/agents")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "*"
+        );
+    }
 }

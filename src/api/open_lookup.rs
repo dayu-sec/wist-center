@@ -112,6 +112,118 @@ pub async fn open_capabilities(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct OpenAgentsQuery {
+    #[serde(default)]
+    pub customer_id: Option<String>,
+    #[serde(default)]
+    pub gateway_id: Option<String>,
+}
+
+/// `GET /api/v1/open/agents?customer_id=…&gateway_id=…`
+///
+/// 列出开放面可见的中心托管 Agent 与可用调查能力，让第三方系统（如 AI MCP / 资产协同）
+/// 无需 Admin Token 即可按可选客户 / 网关筛选发现纳管主机（本期仅按 `api` 角色鉴权）。
+pub async fn open_list_agents(
+    State(state): State<ApiState>,
+    client: PeerConnectInfo,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<OpenAgentsQuery>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_investigation_credential(&state, &headers, &client_key) {
+        return response;
+    }
+
+    let customer_filter = query
+        .customer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let gateway_filter = query
+        .gateway_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    let bindings = match state.store.list_customer_bindings().await {
+        Ok(bindings) => bindings,
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_STORE_UNAVAILABLE,
+                "failed to load customer bindings",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+    let gateways = match state.store.list_gateways().await {
+        Ok(gateways) => gateways,
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_STORE_UNAVAILABLE,
+                "failed to load gateways",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+
+    let mut gateway_ids: Vec<String> = gateways
+        .into_iter()
+        .map(|gateway| gateway.gateway_id)
+        .chain(bindings.iter().map(|binding| binding.gateway_id.clone()))
+        .collect();
+    gateway_ids.sort();
+    gateway_ids.dedup();
+
+    if let Some(gateway_id) = gateway_filter {
+        gateway_ids.retain(|candidate| candidate == gateway_id);
+    }
+    if let Some(customer_id) = customer_filter {
+        gateway_ids.retain(|candidate| {
+            bindings.iter().any(|binding| {
+                binding.gateway_id == *candidate && binding.customer_id == customer_id
+            })
+        });
+    }
+
+    let binding_for = |gateway_id: &str| {
+        bindings
+            .iter()
+            .find(|binding| binding.gateway_id == gateway_id)
+    };
+
+    let mut allowed = Vec::new();
+    for gateway_id in gateway_ids {
+        let agents = match state.store.list_agents_by_gateway(&gateway_id).await {
+            Ok(agents) => agents,
+            Err(err) => {
+                return ApiError::internal_with(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    codes::AGENT_STATUS_LOAD_FAILED,
+                    "failed to load agent status",
+                    err.display_chain(),
+                )
+                .into_response();
+            }
+        };
+        for agent in agents {
+            allowed.push(agent_view(&agent, binding_for(&agent.gateway_id), true));
+        }
+    }
+
+    Json(json!({
+        "total": allowed.len(),
+        "agents": allowed,
+        // 恒为 0：与 `/investigation-grants` 保持契约一致。
+        "denied": 0,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
 pub struct InvestigationGrantsQuery {
     pub customer_id: String,
     pub host_ip: String,
@@ -174,7 +286,7 @@ pub async fn open_investigation_grants(
     // 本期不做对象级授权：命中「客户 + IP」的 Agent 全部返回（`resources` 不参与判定）。
     let allowed: Vec<Value> = agents
         .iter()
-        .map(|agent| grant_view(agent, binding_for(&agent.gateway_id)))
+        .map(|agent| agent_view(agent, binding_for(&agent.gateway_id), false))
         .collect();
 
     Json(json!({
@@ -260,8 +372,12 @@ pub(super) fn ip_part(entry: &str) -> &str {
     token.split('/').next().unwrap_or(token)
 }
 
-/// 网关上报的授权 + agent 自报能力 → 一条对第三方的视图。
-fn grant_view(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord>) -> Value {
+/// 网关上报的授权 + agent 自报能力 → 对第三方的统一 Agent 视图。
+fn agent_view(
+    agent: &StoredAgent,
+    binding: Option<&GatewayCustomerBindingRecord>,
+    include_runtime: bool,
+) -> Value {
     let manifest = agent.data_manifest.as_ref();
     let granted = manifest.and_then(|manifest| manifest.investigation_granted.clone());
     let capabilities = manifest.and_then(|manifest| manifest.investigation_capabilities.clone());
@@ -282,7 +398,7 @@ fn grant_view(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord
     } else {
         None
     };
-    json!({
+    let mut item = json!({
         "agent_id": agent.agent_id,
         "gateway_id": agent.gateway_id,
         "hostname": agent.hostname,
@@ -296,7 +412,17 @@ fn grant_view(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord
         "capabilities": capabilities.unwrap_or_default(),
         "usable_topics": usable.unwrap_or_default(),
         "reason": reason,
-    })
+    });
+    if include_runtime && let Value::Object(map) = &mut item {
+        map.insert(
+            "customer_id".to_string(),
+            json!(binding.map(|b| b.customer_id.as_str())),
+        );
+        map.insert("version".to_string(), json!(agent.version));
+        map.insert("status".to_string(), json!(agent.status));
+        map.insert("health".to_string(), json!(agent.health));
+    }
+    item
 }
 
 /// 下发入口的寻址：`customer_id + host_ip`，必须唯一命中（本期不做对象级授权）。
