@@ -5,6 +5,26 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.43.0-alpha] - 2026-12-10
+
+**开放面的「执行」搬到中心：新增 `POST /api/v1/admin/open-api/exe`。**
+
+### 新增
+
+- `POST /api/v1/admin/open-api/exe`（admin token）：请求体**只有** `{ "token": "wcr_…" }`，
+  中心拿它**回环**调开放面，把状态码 + 返回体回给控制台。
+  为什么放在中心：开放面绑内网 IP + 独立端口（3104），员工电脑连不到；中心自己一定连得到本机 listener。
+- 固定四条（调用方给不了 URL / 方法，所以它不是通用代理）：
+  1. `GET /api/v1/open/capabilities`（期望 200）；
+  2. `GET /api/v1/open/investigation-grants?customer_id=&host_ip=`（样机取库里第一台，没有就明确跳过）；
+  3. `GET /api/v1/open/investigations/{不存在的 id}`（期望 404 —— 证明鉴权已过）；
+  4. 不带令牌的基线 `GET /api/v1/open/capabilities`（期望 401 —— 证明鉴权闸在工作）。
+- 令牌只进请求头，**不进日志、不回显**；返回体超 4 KB 截断并标 `truncated`；单条调用超时 2.5 s。
+
+### 未变
+
+- 开放面的鉴权、路由、CORS 都没动；这是**新增的管理面只读自检**，不改变第三方调用方式。
+
 ## [0.42.0-alpha] - 2026-12-10
 
 **开放面只看角色，不再看 `resources`；顺手把浏览器直连的 CORS 打开。**

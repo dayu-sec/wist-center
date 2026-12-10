@@ -254,7 +254,8 @@ pub(super) fn agent_matches_ip(agent: &StoredAgent, requested: &str) -> bool {
     })
 }
 
-fn ip_part(entry: &str) -> &str {
+/// Agent 的 `ip_addresses` 形如 `en0 192.168.1.5/24`，也可能只是裸 IP。
+pub(super) fn ip_part(entry: &str) -> &str {
     let token = entry.split_whitespace().last().unwrap_or(entry);
     token.split('/').next().unwrap_or(token)
 }

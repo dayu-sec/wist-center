@@ -747,6 +747,12 @@ pub fn router_for(state: ApiState) -> Router {
         )
         // 管理面：开放面探活 + OpenAPI（控制台「接口可用性」页的数据源）。
         .route("/api/v1/admin/open-api", get(open_api_admin::admin_open_api))
+        // 管理面：拿第三方的 `api` 令牌**回环**真调一次（控制台「执行」按钮）。
+        // 只收令牌：调哪几条写在 handler 里，调用方给不了 URL / 方法。
+        .route(
+            "/api/v1/admin/open-api/exe",
+            post(open_api_admin::admin_open_api_exe),
+        )
         // 兜底：未命中的路径 / 方法也回统一错误信封（默认 axum 是空体）。
         .fallback(fallback_not_found)
         .method_not_allowed_fallback(fallback_method_not_allowed)
