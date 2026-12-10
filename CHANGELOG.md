@@ -5,6 +5,32 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.42.0-alpha] - 2026-12-10
+
+**开放面只看角色，不再看 `resources`；顺手把浏览器直连的 CORS 打开。**
+
+### 变更（开放面授权收口为角色）
+
+- 开放面（`/api/v1/open/**`）**不再做对象级授权**：凭据带 `api` 角色即可访问全部客户 / 主机，
+  令牌上的 `resources.agents` / `resources.gateways` 仍会传上来，但**不参与任何判定**。
+  起因：现场按「角色 = 权限」发放令牌，角色对但 `resources` 为空 → 所有寻址类接口 403，
+  表现为「令牌是对的却什么都调不了」。
+- 错误码 `investigation_scope_denied` **不再返回**（词表里保留：消费方可能已按它写分支，
+  历史日志里的老码也不能变成「不认识」）。
+- `GET /api/v1/open/investigation-grants` 的 `denied` 字段**恒为 0**（字段保留，契约不破）。
+- `GET /api/v1/open/investigations/{command_id}` 不按 `subject` / `resources` 收口：
+  带 `api` 角色且知道 `command_id` 即可读（现场明确选「先全开放」，要恢复隔离只改这一处）。
+- ⚠ **安全影响**：任何 `api` 令牌都能查 / 下发到**全部客户**的机器，唯一收口手段是不发 `api` 角色。
+  另：现场凭据的 `subject` 目前全是 `default` —— 幂等键按 `subject` 分命名空间，
+  **同 subject 的不同调用方用同一个 `Idempotency-Key` 会串号**，建议签发时按调用方给 subject。
+
+### 新增（开放面 CORS）
+
+- 开放面响应统一带 `Access-Control-Allow-Origin: *`；预检 `OPTIONS` 直接 `204`
+  （不鉴权、不落 `405` 兜底），放行 `authorization, content-type, idempotency-key`。
+  目的是让控制台「接口可用性」页能在浏览器里直接调接口。
+  管理面 / 网关面**不带**这组头（有单测守着，401 也必须带 ACAO）。
+
 ## [0.41.0-alpha] - 2026-12-10
 
 **开放面角色收敛为 `api`，对外地址可先行声明。**

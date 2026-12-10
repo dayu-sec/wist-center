@@ -343,7 +343,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "403": {
-                            "description": "token 没有 api 角色，或匹配到的 Agent 都不在 resources 范围",
+                            "description": "token 没有 api 角色",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "404": {
@@ -395,7 +395,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "403": {
-                            "description": "token 没有 api 角色，或 Agent 不在 resources 范围",
+                            "description": "token 没有 api 角色",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "404": {
@@ -437,7 +437,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "404": {
-                            "description": "命令不存在，或不在该凭据的 resources 范围（统一 404）",
+                            "description": "命令不存在（本期无对象级授权，不存在就是 404）",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         }
                     }
@@ -495,7 +495,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                         "host_ip": { "type": "string" },
                         "denied": {
                             "type": "integer",
-                            "description": "匹配到但不在当前凭据 resources 范围的 Agent 数量"
+                            "description": "恒为 0：本期不做对象级授权（字段留在契约里，避免已解析它的调用方报错）"
                         },
                         "agents": {
                             "type": "array",

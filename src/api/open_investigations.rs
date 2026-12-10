@@ -148,13 +148,10 @@ pub async fn open_launch_investigation(
     }
 
     // 寻址只有一种：`customer_id + host_ip`；客户绑定、IP 匹配与唯一性在 resolver 里判。
-    let agent =
-        match resolve_launch_agent(&state, &credential, &request.customer_id, &request.host_ip)
-            .await
-        {
-            Ok(agent) => agent,
-            Err(response) => return response,
-        };
+    let agent = match resolve_launch_agent(&state, &request.customer_id, &request.host_ip).await {
+        Ok(agent) => agent,
+        Err(response) => return response,
+    };
     let agent_id = agent.agent_id.as_str();
     let gateway_id = agent.gateway_id.clone();
 
@@ -224,6 +221,11 @@ pub async fn open_launch_investigation(
 ///
 /// 任务状态来自随 `AgentRuntimeStatus` 上来的 `investigations`（≤60s 新鲜度）；
 /// 下发回执来自中心自己的 `target_commands`。报告正文请按 `evidence.cmd_id` 去 `wist-field` 取。
+///
+/// ⚠ **不做归属校验**（2026-12-10 定）：本接口不比对令牌 `subject` 与命令的 `created_by`，
+/// 也不看任何 `resources` —— 拿到 `api` 角色 + 知道 `command_id` 就能读。这是现场"先全开放"的
+/// 选择，不是遗漏；要恢复隔离，改这里一处即可（不一致一律 404）。
+/// 前提提醒：现场凭据的 `subject` 全都是 `default`，所以**基于 subject 的隔离在当前签发习惯下无效**。
 pub async fn open_show_investigation(
     State(state): State<ApiState>,
     client: PeerConnectInfo,
@@ -231,10 +233,10 @@ pub async fn open_show_investigation(
     Path(command_id): Path<String>,
 ) -> Response {
     let client_key = rate_limit::client_key(client);
-    let credential = match require_investigation_credential(&state, &headers, &client_key) {
-        Ok(credential) => credential,
-        Err(response) => return response,
-    };
+    // 认证 + `api` 角色闸；本期没有对象级授权，过了这关就是全量。
+    if let Err(response) = require_investigation_credential(&state, &headers, &client_key) {
+        return response;
+    }
 
     let command = match state.store.get_command(&command_id).await {
         Ok(Some(command)) => command,
@@ -280,14 +282,6 @@ pub async fn open_show_investigation(
         .first()
         .cloned()
         .unwrap_or_else(|| "?".to_string());
-    if !super::open_auth::allows_agent(&credential, agent_id, &gateway_id) {
-        // 不区分「不存在」与「无权看」：与证据服务的口径一致。
-        return ApiError::not_found(
-            codes::COMMAND_NOT_FOUND,
-            format!("command `{command_id}` not found"),
-        )
-        .into_response();
-    }
 
     let task = match state.store.list_agents_by_gateway(&gateway_id).await {
         Ok(agents) => agents
@@ -714,8 +708,14 @@ mod tests {
         assert_eq!(body["error"]["code"], "idempotency_key_required");
     }
 
+    /// 本期不做对象级授权：令牌上的 `resources` 不参与判定 ——
+    /// 列表里写的是别的 Agent，也照样走到下发那一步。
+    ///
+    /// 单测里的 `FileStore` 没有命令队列，所以这里只能看到「下发入口放行了」：
+    /// 要么 200（将来换了带队列的 store），要么 `command_store_unavailable`（本仓库现状）。
+    /// 以前这里是 403 `investigation_scope_denied`，那就说明 scope 闸又回来了。
     #[tokio::test]
-    async fn agents_outside_the_credential_scope_are_denied() {
+    async fn credential_resources_are_ignored_on_launch() {
         let state = test_state(verifier_with("wcr_open", &["agent-2"]));
         seed_agent(&state).await;
         let (status, body) = send(
@@ -727,8 +727,10 @@ mod tests {
             &launch_body(),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"]["code"], "investigation_scope_denied");
+        assert!(
+            status == StatusCode::OK || body["error"]["code"] == "command_store_unavailable",
+            "凭据的 resources 不该拦住下发: {status} {body}"
+        );
     }
 
     #[tokio::test]
@@ -834,11 +836,13 @@ mod tests {
 
     /// 状态读口把「下发回执」和「网关上来的任务状态」拼在一起，
     /// 并明确告诉调用方正文去 `wist-field` 按 `cmd_id` 取。
+    ///
+    /// 令牌的 `resources` 故意写成 `agent-2`：本期不做对象级授权，不匹配也能读。
     #[tokio::test]
     async fn status_returns_the_task_and_the_field_pointer() {
         use crate::infra::{COMMAND_STATE_QUEUED, CommandRecord};
 
-        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        let state = test_state(verifier_with("wcr_open", &["agent-2"]));
         let now = DateTime::now();
         state
             .store
@@ -920,8 +924,30 @@ mod tests {
         assert_eq!(body["evidence"]["cmd_id"], "cmd_open_1");
     }
 
+    /// 401 也要带 CORS：否则浏览器只会看到 `failed to fetch`，看不到
+    /// `missing_open_bearer_token` 这个错误体 —— 现场排查就断在浏览器控制台里。
     #[tokio::test]
-    async fn status_is_scoped_and_unknown_commands_look_missing() {
+    async fn unauthorized_open_response_still_carries_cors_headers() {
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        let response = router_for(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/open/investigation-grants?customer_id=cust-a&host_ip=192.168.1.5")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "*"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_commands_look_missing() {
         let state = test_state(verifier_with("wcr_open", &["agent-2"]));
         seed_agent(&state).await;
         let (status, body) = send(
@@ -1040,7 +1066,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grants_are_filtered_by_credential_scope() {
+    async fn grants_ignore_credential_resources() {
+        // 令牌列表里是 agent-2，但本期不做对象级授权：命中的 agent-1 照样返回。
         let state = test_state(verifier_with("wcr_open", &["agent-2"]));
         seed_agent_with(&state, Some(manifest(Some(vec!["disk"]), None))).await;
         let (status, body) = send(
@@ -1052,7 +1079,8 @@ mod tests {
             "",
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"]["code"], "investigation_scope_denied");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["agents"][0]["agent_id"], "agent-1");
+        assert_eq!(body["denied"], 0);
     }
 }

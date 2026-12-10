@@ -1,4 +1,4 @@
-//! 开放面鉴权：`Authorization: Bearer wcr_…` + 角色 `api` + 对象级授权。
+//! 开放面鉴权：`Authorization: Bearer wcr_…` + 角色 `api`。
 //!
 //! 与 `admin_auth.rs` 的差别：
 //!
@@ -6,9 +6,14 @@
 //! |---|---|---|
 //! | 身份来源 | cred 凭据 **或** break-glass 口令 | **只有** cred 凭据 |
 //! | 角色 | `credentials.admin_roles`（默认 `admin`） | `api`（旧名 `investigation:run` 兼容期仍收） |
-//! | 授权粒度 | 无（管理员看全量） | `resources.agents` / `resources.gateways` |
+//! | 授权粒度 | 无（管理员看全量） | **无（带 `api` 即全量）** |
 //!
-//! **空集合 = 无权限**，不是「全量」：开放面绝不能因为漏配 `resources` 就变成全机队可见。
+//! **本期不做对象级授权**（2026-12-10 决定，见 `wist-design/doc/design/center/open-investigation-api.md` §1）：
+//! 凭据上的 `resources` 仍会随令牌传上来，但**不参与任何判定** —— 角色对就能看全机队。
+//! 要收窄只能在签发端**不给 `api` 角色**。
+//!
+//! 历史口径是「`resources.agents` / `resources.gateways` 命中即放行，空集合 = 无权限」；
+//! 现场按「角色 = 权限」发放令牌时会被静默锁死（角色对、所有寻址类接口 403），已按现场要求去掉。
 
 use axum::{
     http::HeaderMap,
@@ -21,7 +26,7 @@ use crate::config::OPEN_API_ROLES;
 
 const OPEN_AUTH_SCOPE: &str = "open";
 
-/// 认证 + 角色闸。返回的凭据供调用方再做对象级授权（[`allows_agent`]）。
+/// 认证 + 角色闸。过了这一关就是全量：本期没有对象级授权（见模块注释）。
 // 与 `admin_auth` 同口径：`Err` 直接就是可返回的 axum 响应。
 #[allow(clippy::result_large_err)]
 pub(super) fn require_investigation_credential(
@@ -96,24 +101,4 @@ pub(super) fn require_investigation_credential(
 
     rate_limit::clear_auth_failures(state, client_key, OPEN_AUTH_SCOPE);
     Ok(credential)
-}
-
-/// 对象级授权：凭据的 `resources` 是否覆盖这台 Agent。
-///
-/// `resources.agents` 或 `resources.gateways` 任一命中即放行；**两者都没有 = 拒绝**。
-/// 不把「空集合」解释成「全量」——开放面没有管理员那种「看全机队」的身份。
-pub(super) fn allows_agent(
-    credential: &VerifiedCredential,
-    agent_id: &str,
-    gateway_id: &str,
-) -> bool {
-    let listed = |kind: &str| -> &[String] {
-        credential
-            .resources
-            .get(kind)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    };
-    listed("agents").iter().any(|value| value == agent_id)
-        || listed("gateways").iter().any(|value| value == gateway_id)
 }

@@ -12,16 +12,12 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wist_auth::credential::VerifiedCredential;
 
 use crate::infra::{GatewayCustomerBindingRecord, StoredAgent};
 
 use super::{
-    ApiState, PeerConnectInfo, codes,
-    error::ApiError,
-    extract::ApiQuery,
-    open_auth::{allows_agent, require_investigation_credential},
-    rate_limit,
+    ApiState, PeerConnectInfo, codes, error::ApiError, extract::ApiQuery,
+    open_auth::require_investigation_credential, rate_limit,
 };
 
 /// 全局调查题面（与 agentd `TOPICS` / 网关 `[investigations] allowed_topics` 同一闭集）。
@@ -135,10 +131,9 @@ pub async fn open_investigation_grants(
     ApiQuery(query): ApiQuery<InvestigationGrantsQuery>,
 ) -> Response {
     let client_key = rate_limit::client_key(client);
-    let credential = match require_investigation_credential(&state, &headers, &client_key) {
-        Ok(credential) => credential,
-        Err(response) => return response,
-    };
+    if let Err(response) = require_investigation_credential(&state, &headers, &client_key) {
+        return response;
+    }
     let customer_id = query.customer_id.trim();
     let host_ip = query.host_ip.trim();
     if customer_id.is_empty() || host_ip.is_empty() {
@@ -176,35 +171,18 @@ pub async fn open_investigation_grants(
             .find(|binding| binding.gateway_id == gateway_id)
     };
 
-    let mut allowed = Vec::new();
-    let mut denied = 0;
-    for agent in &agents {
-        if !allows_agent(&credential, &agent.agent_id, &agent.gateway_id) {
-            denied += 1;
-            continue;
-        }
-        allowed.push(grant_view(agent, binding_for(&agent.gateway_id)));
-    }
-    if allowed.is_empty() {
-        log::warn!(
-            "event=OpenGrantScopeDenied subject={} customer_id={} host_ip={} matched={}",
-            credential.subject,
-            customer_id,
-            host_ip,
-            agents.len()
-        );
-        return ApiError::forbidden(
-            codes::INVESTIGATION_SCOPE_DENIED,
-            "credential is not scoped to any agent matching this customer / host ip",
-        )
-        .into_response();
-    }
+    // 本期不做对象级授权：命中「客户 + IP」的 Agent 全部返回（`resources` 不参与判定）。
+    let allowed: Vec<Value> = agents
+        .iter()
+        .map(|agent| grant_view(agent, binding_for(&agent.gateway_id)))
+        .collect();
 
     Json(json!({
         "customer_id": customer_id,
         "host_ip": host_ip,
         "agents": allowed,
-        "denied": denied,
+        // 恒为 0：字段留在契约里只是为了不让已按它解析的调用方报错。
+        "denied": 0,
     }))
     .into_response()
 }
@@ -320,11 +298,10 @@ fn grant_view(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord
     })
 }
 
-/// 下发入口的寻址：`customer_id + host_ip`，必须唯一命中且都在凭据范围内。
+/// 下发入口的寻址：`customer_id + host_ip`，必须唯一命中（本期不做对象级授权）。
 #[allow(clippy::result_large_err)]
 pub(super) async fn resolve_launch_agent(
     state: &ApiState,
-    credential: &VerifiedCredential,
     customer_id: &str,
     host_ip: &str,
 ) -> Result<StoredAgent, Response> {
@@ -338,29 +315,16 @@ pub(super) async fn resolve_launch_agent(
         .into_response());
     }
 
-    let agents = agents_by_customer_ip(state, customer_id, host_ip).await?;
-    let matched = agents.len();
-    let mut allowed: Vec<StoredAgent> = agents
-        .into_iter()
-        .filter(|agent| allows_agent(credential, &agent.agent_id, &agent.gateway_id))
-        .collect();
-    match allowed.len() {
-        0 if matched > 0 => Err(ApiError::forbidden(
-            codes::INVESTIGATION_SCOPE_DENIED,
-            "credential is not scoped to any agent matching this customer / host ip",
-        )
-        .into_response()),
+    let mut agents = agents_by_customer_ip(state, customer_id, host_ip).await?;
+    match agents.len() {
         0 => Err(ApiError::not_found(
             codes::AGENT_NOT_FOUND,
             format!("no agent for customer `{customer_id}` with ip `{host_ip}`"),
         )
         .into_response()),
-        1 => Ok(allowed.remove(0)),
+        1 => Ok(agents.remove(0)),
         _ => {
-            let ids: Vec<&str> = allowed
-                .iter()
-                .map(|agent| agent.agent_id.as_str())
-                .collect();
+            let ids: Vec<&str> = agents.iter().map(|agent| agent.agent_id.as_str()).collect();
             Err(ApiError::conflict(
                 codes::INVESTIGATION_AGENT_AMBIGUOUS,
                 format!(

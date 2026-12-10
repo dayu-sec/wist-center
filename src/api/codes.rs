@@ -102,6 +102,8 @@ codes! {
     // 线上错误码**不改**：开放面角色从 `investigation:run` 改名为 `api`，
     // 但这是消费方硬编码的字符串，改它就是断契约。语义仍为「没带开放面角色」。
     INVESTIGATION_ROLE_REQUIRED => "investigation_role_required",
+    // **不再返回**：开放面本期不做对象级授权（0.42）。代码留在词表里，因为消费方可能
+    // 已经按它写了分支；删掉只会让历史日志里的老错误码变成「不认识」。
     INVESTIGATION_SCOPE_DENIED => "investigation_scope_denied",
     INVALID_LINK_TOKEN => "invalid_link_token",
     INVALID_RELEASE_STATUS => "invalid_release_status",

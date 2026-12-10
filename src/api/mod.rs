@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::{
     Router,
     extract::{Extension, OriginalUri, Request, connect_info::ConnectInfo},
-    http::{HeaderValue, Method, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -179,6 +179,49 @@ async fn gateway_initial_config_cors(request: Request, next: Next) -> Response {
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("cache-control"),
     );
+    response
+}
+
+/// 开放面的 CORS：控制台「接口可用性」页要**从浏览器里直接执行**接口（页面在 `:8443`，
+/// 开放面在 `:3104`），跨域没这组头就一个都跑不了。
+///
+/// 只对 `/api/v1/open/**` 生效 —— 管理面 / 网关面不吃这套头，避免外部网页"能调管理面"的错觉。
+/// 预检（`OPTIONS`）直接答 `204`：不让它落进鉴权与 `405` 兵底，否则浏览器连预检都过不去。
+///
+/// 为什么是 `*` 而不是白名单：开放面的身份全在 `Authorization` 头里（没有 cookie、没有客户端
+/// 证书），浏览器不会替第三方自动带上；而现场对外地址可能是域名 / NAT / 回环任意组合，
+/// 白名单只会变成"换个地址就调不动"。要收窄请用角色，不要指望 CORS。
+async fn open_api_cors(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    if !(path == "/api/v1/open" || path.starts_with("/api/v1/open/")) {
+        return next.run(request).await;
+    }
+    let preflight = request.method() == Method::OPTIONS;
+    let mut response = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    if preflight {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        // 第三方会带的就这三个：令牌、JSON、幂等键（少一个，预检就把请求拦下了）。
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, idempotency-key"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+    }
     response
 }
 
@@ -707,6 +750,8 @@ pub fn router_for(state: ApiState) -> Router {
         // 兜底：未命中的路径 / 方法也回统一错误信封（默认 axum 是空体）。
         .fallback(fallback_not_found)
         .method_not_allowed_fallback(fallback_method_not_allowed)
+        // 开放面的 CORS（控制台页面里直接「执行」接口用）；其余面不受影响。
+        .layer(from_fn(open_api_cors))
         .with_state(state)
 }
 
@@ -728,9 +773,64 @@ mod scope_tests {
                 "/api/v1/releases/artifact/{component}/{version}/{filename}",
                 get(|| async { "artifact" }),
             )
+            .layer(from_fn(open_api_cors))
             .layer(from_fn(move |req: Request, next: Next| {
                 scope_guard(scope, req, next)
             }))
+    }
+
+    async fn respond(scope: ListenerScope, method: Method, path: &str) -> Response {
+        probe_router(scope)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn open_face_answers_cors_for_the_console_page() {
+        // 预检：不鉴权、不落 405，直接 204 + 三件套。
+        let response = respond(
+            ListenerScope::Open,
+            Method::OPTIONS,
+            "/api/v1/open/capabilities",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let allowed = response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap()
+            .to_string();
+        for name in ["authorization", "content-type", "idempotency-key"] {
+            assert!(allowed.contains(name), "预检必须放行 {name}：{allowed}");
+        }
+
+        // 真请求：响应上也得带 ACAO —— 否刚浏览器拿得到状态码也读不到。
+        let response = respond(
+            ListenerScope::Open,
+            Method::GET,
+            "/api/v1/open/capabilities",
+        )
+        .await;
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+
+        // 管理面 / 网关面不吃这套头：别让页面以为管理面也能被外部网页调。
+        for scope in [ListenerScope::Admin, ListenerScope::Gateway] {
+            let response = respond(scope, Method::GET, "/api/v1/admin/gateways").await;
+            assert!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "{scope:?} 面不该带 CORS 头"
+            );
+        }
     }
 
     async fn status(scope: ListenerScope, method: Method, path: &str) -> StatusCode {
