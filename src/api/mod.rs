@@ -726,6 +726,10 @@ pub fn router_for(state: ApiState) -> Router {
         // ── 开放面（第三方调查 API）───────────────────────────────────────
         // 只有独立 listeners（`ListenerScope::Open`）才暴露；单 listener 模式刻意不挂。
         .route(
+            "/api/v1/open/agents",
+            get(open_lookup::open_list_agents),
+        )
+        .route(
             "/api/v1/open/capabilities",
             get(open_lookup::open_capabilities),
         )

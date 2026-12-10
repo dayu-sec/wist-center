@@ -287,6 +287,43 @@ fn openapi_document(base_url: Option<&str>) -> Value {
         "servers": [{ "url": server }],
         "security": [{ "bearer": [] }],
         "paths": {
+            "/api/v1/open/agents": {
+                "get": {
+                    "summary": "列出开放面可见的 Agent 清单",
+                    "description": "按可选 customer_id / gateway_id 筛选，返回中心托管的 Agent 及其可用调查能力（本期开放面仅按 api 角色鉴权，不按 resources 过滤）。",
+                    "tags": ["investigation"],
+                    "parameters": [
+                        {
+                            "name": "customer_id",
+                            "in": "query",
+                            "required": false,
+                            "description": "可选：按客户 id 筛选",
+                            "schema": { "type": "string" }
+                        },
+                        {
+                            "name": "gateway_id",
+                            "in": "query",
+                            "required": false,
+                            "description": "可选：按站点网关 id 筛选",
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "开放面可见的 Agent 列表",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OpenAgentsListResponse" } } }
+                        },
+                        "401": {
+                            "description": "缺失 / 过期 / 撤销 / 不认识的 Bearer token",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+                        },
+                        "403": {
+                            "description": "token 没有 api 角色",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+                        }
+                    }
+                }
+            },
             "/api/v1/open/capabilities": {
                 "get": {
                     "summary": "列出可用的调查能力",
@@ -465,6 +502,20 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                                 "severity": { "type": "string" },
                                 "fields": { "type": ["object", "null"] }
                             }
+                        }
+                    }
+                },
+                "OpenAgentsListResponse": {
+                    "type": "object",
+                    "properties": {
+                        "total": { "type": "integer" },
+                        "denied": {
+                            "type": "integer",
+                            "description": "恒为 0（保留字段，与 /investigation-grants 契约保持一致）"
+                        },
+                        "agents": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/OpenInvestigationAgentGrant" }
                         }
                     }
                 },
@@ -664,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn the_spec_documents_the_four_business_endpoints() {
+    fn the_spec_documents_the_five_business_endpoints() {
         let document = openapi_document(None);
         let paths = document["paths"].as_object().expect("paths");
         let mut names: Vec<&str> = paths.keys().map(String::as_str).collect();
@@ -672,6 +723,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "/api/v1/open/agents",
                 "/api/v1/open/capabilities",
                 "/api/v1/open/investigation-grants",
                 "/api/v1/open/investigations",
