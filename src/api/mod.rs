@@ -32,7 +32,7 @@ mod gateway_ops;
 mod install;
 /// 开放面探活 + OpenAPI 文档（管理面「接口可用性」页的数据源）。
 mod open_api_admin;
-/// 开放面鉴权：wist-cred Bearer token + `investigation:run` 角色 + 对象级授权。
+/// 开放面鉴权：wist-cred Bearer token + `api` 角色 + 对象级授权。
 mod open_auth;
 /// 第三方下发调查：发起 / 任务状态。
 mod open_investigations;

@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::{ApiState, PeerConnectInfo, admin_auth::require_admin_bearer, codes, rate_limit};
 
-/// 开放面唯一需要的角色（与 `open_auth` 同口径）。
-const REQUIRED_ROLE: &str = "investigation:run";
+/// 开放面接受的角色（与 `open_auth` 同口径）：`api` 是主名，`investigation:run` 是旧名。
+const REQUIRED_ROLE: &str = "api";
 /// 单条探活的超时：自我探测必须比任何调用方都短，不能把页面拖住。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -302,7 +302,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "403": {
-                            "description": "token 没有 investigation:run",
+                            "description": "token 没有 api 角色",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         }
                     }
@@ -343,7 +343,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "403": {
-                            "description": "token 没有 investigation:run，或匹配到的 Agent 都不在 resources 范围",
+                            "description": "token 没有 api 角色，或匹配到的 Agent 都不在 resources 范围",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "404": {
@@ -395,7 +395,7 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "403": {
-                            "description": "token 没有 investigation:run，或 Agent 不在 resources 范围",
+                            "description": "token 没有 api 角色，或 Agent 不在 resources 范围",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
                         },
                         "404": {

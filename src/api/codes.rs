@@ -99,6 +99,8 @@ codes! {
     INVALID_INSTALL_TOKEN => "invalid_install_token",
     INVESTIGATION_AGENT_AMBIGUOUS => "investigation_agent_ambiguous",
     INVESTIGATION_REPORT_NOT_FOUND => "investigation_report_not_found",
+    // 线上错误码**不改**：开放面角色从 `investigation:run` 改名为 `api`，
+    // 但这是消费方硬编码的字符串，改它就是断契约。语义仍为「没带开放面角色」。
     INVESTIGATION_ROLE_REQUIRED => "investigation_role_required",
     INVESTIGATION_SCOPE_DENIED => "investigation_scope_denied",
     INVALID_LINK_TOKEN => "invalid_link_token",

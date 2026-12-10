@@ -5,6 +5,29 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.41.0-alpha] - 2026-12-10
+
+**开放面角色收敛为 `api`，对外地址可先行声明。**
+
+### 变更（开放面角色改名）
+
+- 开放面（第三方调查 API）要求的角色从 `investigation:run` 改为 **`api`**：`server.open_addr`
+  的启动校验、请求期角色闸、`GET /api/v1/admin/open-api` 的 `required_role`、OpenAPI 文档里
+  的 403 说明都按新名走。
+- **兼容期保留旧名**：`known_roles` / 凭据里带 `investigation:run` 仍然放行 —— 已接入现场的
+  `cred.toml` 不改也能继续用，下个大版本再删。
+- `credentials.known_roles` 默认值从 `["admin","read","investigation:run"]` 收敛为
+  **`["admin","api"]`**：`read` 不再是默认角色（谁能进管理面由 `admin_roles` 决定）。
+- 线上错误码 `investigation_role_required` **保持不变**（消费方硬编码），语义仍是
+  「没带开放面角色」。
+
+### 变更（开放面对外地址）
+
+- `server.open_public_url` 不再要求 `server.open_addr` 同时存在：**地址可以先行声明**
+  （接口清单的 `servers`、控制台 curl 示例、给第三方的文档都要它），listener 是否真起仍由
+  `open_addr` 决定。原先两者同生同死，导致「面还没开」时控制台只能显示占位符。
+  地址格式仍校验（必须 `http://` / `https://`）。
+
 ## [0.40.0-alpha] - 2026-12-06
 
 ### 新增（审批终端包下发）

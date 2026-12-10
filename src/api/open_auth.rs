@@ -1,11 +1,11 @@
-//! 开放面鉴权：`Authorization: Bearer wcr_…` + 角色 `investigation:run` + 对象级授权。
+//! 开放面鉴权：`Authorization: Bearer wcr_…` + 角色 `api` + 对象级授权。
 //!
 //! 与 `admin_auth.rs` 的差别：
 //!
 //! | | 管理面 | 开放面 |
 //! |---|---|---|
 //! | 身份来源 | cred 凭据 **或** break-glass 口令 | **只有** cred 凭据 |
-//! | 角色 | `credentials.admin_roles`（默认 `admin`） | 固定 `investigation:run` |
+//! | 角色 | `credentials.admin_roles`（默认 `admin`） | `api`（旧名 `investigation:run` 兼容期仍收） |
 //! | 授权粒度 | 无（管理员看全量） | `resources.agents` / `resources.gateways` |
 //!
 //! **空集合 = 无权限**，不是「全量」：开放面绝不能因为漏配 `resources` 就变成全机队可见。
@@ -17,10 +17,9 @@ use axum::{
 use wist_auth::credential::{CredentialError, VerifiedCredential};
 
 use super::{ApiState, codes, error::ApiError, rate_limit};
+use crate::config::OPEN_API_ROLES;
 
 const OPEN_AUTH_SCOPE: &str = "open";
-/// 开放面唯一需要的角色（与 `wist-cred` 的示例口径一致）。
-const INVESTIGATION_ROLE: &str = "investigation:run";
 
 /// 认证 + 角色闸。返回的凭据供调用方再做对象级授权（[`allows_agent`]）。
 // 与 `admin_auth` 同口径：`Err` 直接就是可返回的 axum 响应。
@@ -79,17 +78,17 @@ pub(super) fn require_investigation_credential(
     if !credential
         .roles
         .iter()
-        .any(|role| role == INVESTIGATION_ROLE)
+        .any(|role| OPEN_API_ROLES.contains(&role.as_str()))
     {
         log::warn!(
-            "event=OpenAuthForbidden subject={} credential_id={} roles={:?} required={INVESTIGATION_ROLE}",
+            "event=OpenAuthForbidden subject={} credential_id={} roles={:?} required=api",
             credential.subject,
             credential.credential_id,
             credential.roles,
         );
         return Err(ApiError::forbidden(
             codes::INVESTIGATION_ROLE_REQUIRED,
-            format!("credential must carry the `{INVESTIGATION_ROLE}` role"),
+            "credential must carry the `api` role",
         )
         .with_no_store()
         .into_response());

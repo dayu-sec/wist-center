@@ -408,7 +408,7 @@ mod tests {
         ))
     }
 
-    /// 造一个带 `investigation:run` 凭据的验证器：直接写摘要表文件，
+    /// 造一个带 `api` 凭据的验证器：直接写摘要表文件，
     /// `Peer::open` 启动时加载（只存 sha256，不依赖 cred 推送）。
     fn verifier_with(token: &str, agents: &[&str]) -> CredentialVerifier {
         let store_path = temp_path("credentials");
@@ -422,7 +422,7 @@ mod tests {
                 "credential_id": "cred_open_1",
                 "digest": format!("sha256:{}", crate::infra::sha256_hex(token)),
                 "subject": "svc-siem",
-                "roles": ["investigation:run"],
+                "roles": ["api"],
                 "resources": { "agents": agents },
                 "audience": "wist-center",
                 "issued_at": now,
@@ -432,9 +432,9 @@ mod tests {
         });
         std::fs::write(&store_path, entry.to_string()).expect("write credential store");
         let peer = Peer::open(PeerConfig::new("wist-center", store_path).known_roles([
+            "api",
             "investigation:run",
             "admin",
-            "read",
         ]))
         .expect("open peer");
         CredentialVerifier::new(peer)

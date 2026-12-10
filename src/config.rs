@@ -100,12 +100,14 @@ const DEFAULT_CREDENTIALS_LISTEN: &str = "0.0.0.0:3103";
 const DEFAULT_CREDENTIALS_STORE_PATH: &str = "state/credentials.json";
 /// 允许的签发方（cred 客户端证书的身份）。
 const DEFAULT_CREDENTIALS_ISSUERS: &[&str] = &["wist-cred"];
-/// 本服务认识的角色：`admin` 进管理面，`read` 只读。
-const DEFAULT_CREDENTIALS_KNOWN_ROLES: &[&str] = &["admin", "read", "investigation:run"];
+/// 本服务认识的角色：`admin` 进管理面，`api` 走开放面。
+const DEFAULT_CREDENTIALS_KNOWN_ROLES: &[&str] = &["admin", "api"];
 /// 进管理面所需角色（空 = 不按角色卡）。
 const DEFAULT_CREDENTIALS_ADMIN_ROLES: &[&str] = &["admin"];
-/// 开放面唯一需要的角色（与 `api::open_auth` 同口径）。
-const OPEN_INVESTIGATION_ROLE: &str = "investigation:run";
+/// 开放面接受的角色（与 `api::open_auth` 同口径）：`api` 是主名，
+/// `investigation:run` 是**旧名** —— 只为一版兼容期留着（已接入现场的 `cred.toml`
+/// 里 `roles` 写的是它，改名的现场还在陆续重接）。
+pub(crate) const OPEN_API_ROLES: &[&str] = &["api", "investigation:run"];
 /// 一次性接入券（link）的**短 TTL** 默认值：15 分钟（带外交付 + 现场执行的短窗口）。
 const DEFAULT_LINK_TTL_SECONDS: i64 = 15 * 60;
 /// 规则发布 tag 列表缓存默认值（秒）。
@@ -306,6 +308,14 @@ impl CredentialsConfig {
                 .admin_roles
                 .iter()
                 .any(|required| roles.iter().any(|role| role == required))
+    }
+
+    /// 开放面角色是否在本服务的词汇表里（`api`，或兼容期的旧名 `investigation:run`）。
+    /// 不在表里 → cred 会把角色裁掉，调用侧永远 403，所以 `open_addr` 的启动校验用它。
+    pub fn knows_open_api_role(&self) -> bool {
+        self.known_roles
+            .iter()
+            .any(|role| OPEN_API_ROLES.contains(&role.as_str()))
     }
 }
 
@@ -886,21 +896,22 @@ impl CenterConfig {
                     "server.open_addr requires [credentials].enabled = true",
                 ));
             }
-            // 角色表里没有这个角色 → cred 会把角色裁掉，所有调用都 403。启动期就拒。
-            if !self
-                .credentials
-                .known_roles
-                .iter()
-                .any(|role| role == OPEN_INVESTIGATION_ROLE)
-            {
-                return Err(config_validation(format!(
-                    "server.open_addr requires `{OPEN_INVESTIGATION_ROLE}` in credentials.known_roles"
-                )));
+            // 角色表里没有开放面角色 → cred 会把角色裁掉，所有调用都 403。启动期就拒。
+            if !self.credentials.knows_open_api_role() {
+                return Err(config_validation(
+                    "server.open_addr requires `api` (or the legacy `investigation:run`) \
+                     in credentials.known_roles",
+                ));
             }
         }
-        if self.open_public_url.is_some() && self.open_addr.is_none() {
+        // 开放面**对外地址**与 listener 解耦：地址可以先声明（接口清单、给第三方的文档、
+        // 控制台 curl 示例都要它），listener 是否真的起由 `open_addr` 决定（页面会显示「未启用」）。
+        // 原先两者同生同死，结果「面还没开」时控制台只能显示占位符 —— 而这一阶段恰恰是要发文档的时候。
+        if let Some(url) = self.open_public_url.as_deref()
+            && !(url.starts_with("https://") || url.starts_with("http://"))
+        {
             return Err(config_validation(
-                "server.open_public_url requires server.open_addr",
+                "server.open_public_url must start with http:// or https://",
             ));
         }
         require_non_empty("server.public_url", &self.public_url)?;
@@ -2200,7 +2211,7 @@ listen_addr = ""
             "{err}"
         );
 
-        // 开了验证器但角色表没带 investigation:run：cred 会裁掉角色，调用侧永远 403。
+        // 开了验证器但角色表没带开放面角色：cred 会裁掉角色，调用侧永远 403。
         let missing_role = write_temp_config(
             r#"
 [server]
@@ -2213,7 +2224,7 @@ known_roles = ["admin"]
 "#,
         );
         let err = CenterConfig::load_from_path(&missing_role).expect_err("missing role");
-        assert!(format!("{err}").contains("investigation:run"), "{err}");
+        assert!(format!("{err}").contains("api"), "{err}");
     }
 
     #[test]
@@ -2653,10 +2664,7 @@ hmac_secret = "hmac"
         let config = CenterConfig::load_from_path(&path).expect("config loads");
         assert!(!config.credentials.enabled);
         assert_eq!(config.credentials.audience, "wist-center");
-        assert_eq!(
-            config.credentials.known_roles,
-            ["admin", "read", "investigation:run"]
-        );
+        assert_eq!(config.credentials.known_roles, ["admin", "api"]);
         assert_eq!(config.credentials.admin_roles, ["admin"]);
         assert_eq!(config.credentials.allowed_issuers, ["wist-cred"]);
         // 相对路径按配置目录解析。
@@ -2672,6 +2680,20 @@ hmac_secret = "hmac"
                 .credentials
                 .grants_admin(&["read".to_string(), "admin".to_string()])
         );
+    }
+
+    #[test]
+    fn open_api_role_accepts_the_new_name_and_the_legacy_one() {
+        let with = |roles: &[&str]| CredentialsConfig {
+            known_roles: roles.iter().map(|role| role.to_string()).collect(),
+            ..CredentialsConfig::default()
+        };
+        assert!(!with(&["admin"]).knows_open_api_role());
+        assert!(with(&["api"]).knows_open_api_role());
+        // 兼容期：已接入现场的 `cred.toml` 里 `roles` 还是旧名，不能一下打死。
+        assert!(with(&["investigation:run"]).knows_open_api_role());
+        // 默认词表就是 admin + api。
+        assert!(CredentialsConfig::default().knows_open_api_role());
     }
 
     #[test]
