@@ -849,6 +849,19 @@ impl Store for PgStore {
         Ok(rows.into_iter().map(AgentRow::into_stored).collect())
     }
 
+    async fn list_agents(&self) -> Result<Vec<StoredAgent>, StoreError> {
+        let rows: Vec<AgentRow> = sqlx::query_as(
+            "SELECT agent_id, gateway_id, instance_id, version, status, health, \
+                    memory_bytes, cpu_percent, admin_latency_ms, last_seen_at, \
+                    node_id, hostname, ip_addresses, data_manifest, investigations \
+             FROM agent_status ORDER BY gateway_id, agent_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "list agents")?;
+        Ok(rows.into_iter().map(AgentRow::into_stored).collect())
+    }
+
     // ── 指令（Command）资源：整条记录进 payload，只把查询列单独落库 ──────────
 
     async fn insert_command(

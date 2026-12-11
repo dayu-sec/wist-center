@@ -372,11 +372,14 @@ Mounted on a **separate listener** (`server.open_addr`), never on the gateway or
 and never on the single-listener (combined) face. Configured via `server.open_addr` /
 `server.open_public_url` (or `WARP_INSIGHT_CENTER_OPEN_ADDR` / `_OPEN_PUBLIC_URL`).
 
-Authenticated by a `wist-cred` Bearer token with `roles = ["investigation:run"]`; object scope
-comes from `resources.agents` / `resources.gateways`. An empty scope set means **no** access.
+Authenticated by a `wist-cred` Bearer token with `roles = ["api"]` (legacy name
+`investigation:run` is still accepted). Object-level authorization is **not** applied
+(decided 2026-12-10): `resources` is carried but ignored — the role alone grants access to the
+whole fleet. To narrow access, do not issue the `api` role.
 
 | Method | Path | Notes |
 | --- | --- | --- |
+| `GET` | `/api/v1/open/agents?customer_id=&gateway_id=&limit=` | Discover managed agents (archived gateways excluded; `limit` defaults to 200 / max 1000, `truncated` flags a cut-off result). |
 | `GET` | `/api/v1/open/capabilities` | The platform's investigation topics (global). |
 | `GET` | `/api/v1/open/investigation-grants?customer_id=&host_ip=` | Resolve a host by customer + IP and return granted topics / capabilities / usable topics. |
 | `POST` | `/api/v1/open/investigations` | Dispatch one investigation. Requires `Idempotency-Key`. Body: `{ customer_id, host_ip, topic, external_ref? }`. Returns `202 { command_id, evidence: { service: "wist-field", cmd_id } }`. |
@@ -390,7 +393,8 @@ action (`POST /api/v1/admin/gateways/:gw/agents/:agent/investigations`).
 
 Reports are **not** proxied by the center: the agent writes them to `wist-field` (evidence store,
 keyed by `command_id`). A credential without the role gets `403 investigation_role_required`;
-an agent outside `resources` gets `403 investigation_scope_denied`.
+`investigation_scope_denied` is never returned since 0.42 (the code stays reserved for callers
+that already branch on it).
 
 The console page **接口可用性** (`/interfaces`) reads `GET /api/v1/admin/open-api`: the center
 self-probes the open listener (loopback) and returns its OpenAPI 3.1 document.

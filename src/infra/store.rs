@@ -1018,6 +1018,11 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         gateway_id: &str,
     ) -> Result<Vec<StoredAgent>, StoreError>;
 
+    /// 查询**全部** Agent 状态（按 `gateway_id` + `agent_id` 排序）。
+    ///
+    /// 给「整机队发现」类读口用：一次读全量，避免按网关逐次查询（N+1）。
+    async fn list_agents(&self) -> Result<Vec<StoredAgent>, StoreError>;
+
     // ── 指令（Command）资源 ─────────────────────────────────────────
 
     /// 插入一条指令与它的逐目标投递记录（同一事务 / 同一次文件写）。
@@ -2318,6 +2323,17 @@ impl FileStore {
         Ok(agents)
     }
 
+    pub fn list_agents(&self) -> Result<Vec<StoredAgent>, StoreError> {
+        let snapshot = self.load()?;
+        let mut agents: Vec<StoredAgent> = snapshot.agents.into_values().collect();
+        agents.sort_by(|left, right| {
+            left.gateway_id
+                .cmp(&right.gateway_id)
+                .then_with(|| left.agent_id.cmp(&right.agent_id))
+        });
+        Ok(agents)
+    }
+
     fn lock(&self) -> Result<StoreLockGuard<'_>, StoreError> {
         let process_guard = self.lock.lock().map_err(|_| {
             StoreReason::Io
@@ -2589,6 +2605,10 @@ impl Store for FileStore {
         gateway_id: &str,
     ) -> Result<Vec<StoredAgent>, StoreError> {
         FileStore::list_agents_by_gateway(self, gateway_id)
+    }
+
+    async fn list_agents(&self) -> Result<Vec<StoredAgent>, StoreError> {
+        FileStore::list_agents(self)
     }
 
     async fn insert_command(

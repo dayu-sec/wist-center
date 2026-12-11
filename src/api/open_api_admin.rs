@@ -281,7 +281,7 @@ fn loopback_host_port(addr: &str) -> String {
 
 /// 令牌形状上限：cred 签出来的是 `wcr_` + 64 个十六进制。
 const TOKEN_MAX_CHARS: usize = 200;
-/// 单次调用的超时：连续四条，页面最多等这么久。
+/// 单次调用的超时：连续五条，页面最多等这么久。
 const EXE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// 返回体只回前这么多字符：这是给人看的自检，不是数据通道。
 const EXE_BODY_LIMIT: usize = 4096;
@@ -361,7 +361,7 @@ pub async fn admin_open_api_exe(
         }
     };
 
-    let mut results = Vec::with_capacity(4);
+    let mut results = Vec::with_capacity(5);
 
     // 1) 带令牌：题面清单。这一关只验「令牌 + 角色」。
     results.push(
@@ -376,7 +376,20 @@ pub async fn admin_open_api_exe(
         .await,
     );
 
-    // 2) 带令牌：按「客户 + 主机 IP」查授权。样机取库里第一台，拼不出参数就明说跳过。
+    // 2) 带令牌：Agent 发现清单（无筛选）。
+    results.push(
+        run_exe(
+            &client,
+            "agents",
+            "Agent 清单（发现）",
+            &format!("{base}/api/v1/open/agents"),
+            Some(token),
+            200,
+        )
+        .await,
+    );
+
+    // 3) 带令牌：按「客户 + 主机 IP」查授权。样机取库里第一台，拼不出参数就明说跳过。
     match sample_customer_host(&state).await {
         Some((customer_id, host_ip)) => {
             let url = format!(
@@ -409,7 +422,7 @@ pub async fn admin_open_api_exe(
         })),
     }
 
-    // 3) 带令牌：读一个不存在的命令 —— 404 说明鉴权过了，401 说明令牌不行。
+    // 4) 带令牌：读一个不存在的命令 —— 404 说明鉴权过了，401 说明令牌不行。
     results.push(
         run_exe(
             &client,
@@ -422,7 +435,7 @@ pub async fn admin_open_api_exe(
         .await,
     );
 
-    // 4) 基线：不带令牌 —— 401 才能证明鉴权闸在工作。
+    // 5) 基线：不带令牌 —— 401 才能证明鉴权闸在工作。
     results.push(
         run_exe(
             &client,
@@ -568,11 +581,11 @@ async fn sample_customer_host(state: &ApiState) -> Option<(String, String)> {
     None
 }
 
-/// 开放面的 OpenAPI 3.1 文档（四个业务接口，手写比引入生成器更可控）。
+/// 开放面的 OpenAPI 3.1 文档（五个业务接口，手写比引入生成器更可控）。
 ///
 /// `servers[0].url` 用 `open_public_url`；没配时给占位符 —— 页面据此生成 curl，
 /// 让调用方知道要替换哪一段。
-fn openapi_document(base_url: Option<&str>) -> Value {
+pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
     let server = base_url
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -587,6 +600,54 @@ fn openapi_document(base_url: Option<&str>) -> Value {
         "servers": [{ "url": server }],
         "security": [{ "bearer": [] }],
         "paths": {
+            "/api/v1/open/agents": {
+                "get": {
+                    "summary": "列出开放面可见的 Agent 清单",
+                    "description": "按可选 customer_id / gateway_id 筛选，返回中心托管的 Agent 及其可用调查能力。结果按 gateway_id + agent_id 排序后取前 limit 条（默认 200、上限 1000）；truncated=true 表示还有未返回的结果。status / health 是网关最后一次上报的值，用 reported_at 判断新鲜度。本期开放面仅按 api 角色鉴权（不按 resources 过滤），已归档网关不在结果里。",
+                    "tags": ["investigation"],
+                    "parameters": [
+                        {
+                            "name": "customer_id",
+                            "in": "query",
+                            "required": false,
+                            "description": "可选：按客户 id 筛选（空白串 → 400）",
+                            "schema": { "type": "string" }
+                        },
+                        {
+                            "name": "gateway_id",
+                            "in": "query",
+                            "required": false,
+                            "description": "可选：按站点网关 id 筛选（空白串 → 400）",
+                            "schema": { "type": "string" }
+                        },
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "description": "最多返回多少条（默认 200，上限 1000）",
+                            "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "开放面可见的 Agent 列表",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OpenAgentsListResponse" } } }
+                        },
+                        "400": {
+                            "description": "筛选参数为空白串 / limit 越界",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+                        },
+                        "401": {
+                            "description": "缺失 / 过期 / 撤销 / 不认识的 Bearer token",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+                        },
+                        "403": {
+                            "description": "token 没有 api 角色",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } } }
+                        }
+                    }
+                }
+            },
             "/api/v1/open/capabilities": {
                 "get": {
                     "summary": "列出可用的调查能力",
@@ -786,6 +847,49 @@ fn openapi_document(base_url: Option<&str>) -> Value {
                         "label": { "type": "string" },
                         "summary": { "type": "string" },
                         "platforms": { "type": "array", "items": { "type": "string" } }
+                    }
+                },
+                "OpenAgentsListResponse": {
+                    "type": "object",
+                    "properties": {
+                        "total": {
+                            "type": "integer",
+                            "description": "命中筛选的 Agent 总数，可能大于 agents 长度（被 limit 截断）"
+                        },
+                        "truncated": {
+                            "type": "boolean",
+                            "description": "true = 还有未返回的 Agent；调大 limit 或按 customer_id / gateway_id 收窄"
+                        },
+                        "agents": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/OpenAgentView" }
+                        }
+                    }
+                },
+                "OpenAgentView": {
+                    "type": "object",
+                    "description": "开放面可见的 Agent：授权视图 + 运行时 / 客户绑定字段。",
+                    "properties": {
+                        "agent_id": { "type": "string" },
+                        "gateway_id": { "type": "string" },
+                        "customer_id": {
+                            "type": ["string", "null"],
+                            "description": "网关当前绑定的客户；null = 未绑定"
+                        },
+                        "hostname": { "type": ["string", "null"] },
+                        "ip_addresses": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "reported_at": { "type": "string", "format": "date-time" },
+                        "version": { "type": "string" },
+                        "status": { "type": "string" },
+                        "health": { "type": "string" },
+                        "binding_status": { "type": ["string", "null"] },
+                        "binding_revision": { "type": ["integer", "null"] },
+                        "grant_reported": { "type": "boolean" },
+                        "granted_topics": { "type": "array", "items": { "type": "string" } },
+                        "capabilities_reported": { "type": "boolean" },
+                        "capabilities": { "type": "array", "items": { "type": "string" } },
+                        "usable_topics": { "type": "array", "items": { "type": "string" } },
+                        "reason": { "type": ["string", "null"], "description": "未上报时的原因；grant_reported=false 不等于全关" }
                     }
                 },
                 "OpenInvestigationGrants": {
@@ -998,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn the_spec_documents_the_four_business_endpoints() {
+    fn the_spec_documents_the_five_business_endpoints() {
         let document = openapi_document(None);
         let paths = document["paths"].as_object().expect("paths");
         let mut names: Vec<&str> = paths.keys().map(String::as_str).collect();
@@ -1006,6 +1110,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "/api/v1/open/agents",
                 "/api/v1/open/capabilities",
                 "/api/v1/open/investigation-grants",
                 "/api/v1/open/investigations",

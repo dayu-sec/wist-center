@@ -4,14 +4,17 @@
 //! 而授权（grant）与能力（capabilities）是网关按机器判的，中心只把它们**如实转述**。
 //! 解析与授权判定放在这里，`open_investigations` 只负责下发 / 查状态。
 
+use std::collections::{HashMap, HashSet};
+
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wist_control::types::DateTime;
 
 use crate::infra::{GatewayCustomerBindingRecord, StoredAgent};
 
@@ -112,6 +115,165 @@ pub async fn open_capabilities(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct OpenAgentsQuery {
+    #[serde(default)]
+    pub customer_id: Option<String>,
+    #[serde(default)]
+    pub gateway_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 单次返回条数默认值：开放面是公网入口，不能一次把整机队都吐出来。
+const DEFAULT_AGENT_LIMIT: usize = 200;
+/// 单次返回条数上限（调用方显式要更多时封顶到这里）。
+const MAX_AGENT_LIMIT: usize = 1000;
+
+/// `GET /api/v1/open/agents?customer_id=…&gateway_id=…&limit=…`
+///
+/// 列出开放面可见的中心托管 Agent：让第三方系统（AI MCP / 资产协同）不必先知道
+/// 每个 `customer_id` + `host_ip` 也能发现纳管主机。本期开放面仅按 `api` 角色鉴权
+/// （不按 `resources` 过滤，见 `open_auth`），已归档网关不在结果里。
+pub async fn open_list_agents(
+    State(state): State<ApiState>,
+    client: PeerConnectInfo,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<OpenAgentsQuery>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_investigation_credential(&state, &headers, &client_key) {
+        return response;
+    }
+
+    // 空白串不是「不过滤」：`?customer_id=` 静默退化成全量查询，调用方很难察觉筛选没生效。
+    let customer_filter = match non_empty(query.customer_id.as_deref(), "customer_id") {
+        Ok(value) => value,
+        Err(message) => {
+            return ApiError::bad_request(codes::INVALID_QUERY, message).into_response();
+        }
+    };
+    let gateway_filter = match non_empty(query.gateway_id.as_deref(), "gateway_id") {
+        Ok(value) => value,
+        Err(message) => {
+            return ApiError::bad_request(codes::INVALID_QUERY, message).into_response();
+        }
+    };
+    let limit = match query.limit {
+        None => DEFAULT_AGENT_LIMIT,
+        Some(value) if (1..=MAX_AGENT_LIMIT).contains(&value) => value,
+        Some(_) => {
+            return ApiError::bad_request(
+                codes::INVALID_QUERY,
+                format!("limit must be between 1 and {MAX_AGENT_LIMIT}"),
+            )
+            .into_response();
+        }
+    };
+
+    let bindings = match state.store.list_customer_bindings().await {
+        Ok(bindings) => bindings,
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_STORE_UNAVAILABLE,
+                "failed to load customer bindings",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+    let gateways = match state.store.list_gateways().await {
+        Ok(gateways) => gateways,
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_STORE_UNAVAILABLE,
+                "failed to load gateways",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+    let agents = match state.store.list_agents().await {
+        Ok(agents) => agents,
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::AGENT_STATUS_LOAD_FAILED,
+                "failed to load agent status",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+
+    // 归档是标记（网关可能重新上线）：管理面默认不展示，开放面也不能把退役网关的旧 Agent
+    // 当成在线资产发给第三方。
+    let archived: HashSet<&str> = gateways
+        .iter()
+        .filter(|gateway| gateway.archived_at.is_some())
+        .map(|gateway| gateway.gateway_id.as_str())
+        .collect();
+    let mut visible: HashSet<&str> = gateways
+        .iter()
+        .filter(|gateway| gateway.archived_at.is_none())
+        .map(|gateway| gateway.gateway_id.as_str())
+        .collect();
+    // 有绑定但网关记录缺失时仍纳入：宁可多一台，也别让已授权的机器「看不见」。
+    for binding in &bindings {
+        if !archived.contains(binding.gateway_id.as_str()) {
+            visible.insert(binding.gateway_id.as_str());
+        }
+    }
+
+    let binding_for: HashMap<&str, &GatewayCustomerBindingRecord> = bindings
+        .iter()
+        .map(|binding| (binding.gateway_id.as_str(), binding))
+        .collect();
+
+    if let Some(gateway_id) = gateway_filter {
+        visible.retain(|candidate| *candidate == gateway_id);
+    }
+    if let Some(customer_id) = customer_filter {
+        visible.retain(|candidate| {
+            binding_for
+                .get(candidate)
+                .is_some_and(|binding| binding.customer_id == customer_id)
+        });
+    }
+
+    let mut items = Vec::new();
+    let mut matched = 0usize;
+    for agent in &agents {
+        if !visible.contains(agent.gateway_id.as_str()) {
+            continue;
+        }
+        matched += 1;
+        if items.len() < limit {
+            let binding = binding_for.get(agent.gateway_id.as_str()).copied();
+            items.push(AgentListItem::new(agent, binding));
+        }
+    }
+
+    Json(json!({
+        // 命中筛选的总数：可能大于 `agents` 长度（被 `limit` 截断），见 `truncated`。
+        "total": matched,
+        "truncated": matched > items.len(),
+        "agents": items,
+    }))
+    .into_response()
+}
+
+/// 可选筛选参数：`None` = 不筛；空白串是**错误**（不是「不过滤」）。
+fn non_empty<'a>(value: Option<&'a str>, name: &str) -> Result<Option<&'a str>, String> {
+    match value {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Err(format!("{name} must not be empty")),
+        Some(raw) => Ok(Some(raw.trim())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub struct InvestigationGrantsQuery {
     pub customer_id: String,
     pub host_ip: String,
@@ -172,9 +334,9 @@ pub async fn open_investigation_grants(
     };
 
     // 本期不做对象级授权：命中「客户 + IP」的 Agent 全部返回（`resources` 不参与判定）。
-    let allowed: Vec<Value> = agents
+    let allowed: Vec<AgentGrantView> = agents
         .iter()
-        .map(|agent| grant_view(agent, binding_for(&agent.gateway_id)))
+        .map(|agent| AgentGrantView::new(agent, binding_for(&agent.gateway_id)))
         .collect();
 
     Json(json!({
@@ -260,43 +422,96 @@ pub(super) fn ip_part(entry: &str) -> &str {
     token.split('/').next().unwrap_or(token)
 }
 
-/// 网关上报的授权 + agent 自报能力 → 一条对第三方的视图。
-fn grant_view(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord>) -> Value {
-    let manifest = agent.data_manifest.as_ref();
-    let granted = manifest.and_then(|manifest| manifest.investigation_granted.clone());
-    let capabilities = manifest.and_then(|manifest| manifest.investigation_capabilities.clone());
-    let usable = match (&granted, &capabilities) {
-        (Some(granted), Some(capabilities)) => Some(
-            granted
-                .iter()
-                .filter(|topic| capabilities.iter().any(|capability| capability == *topic))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ),
-        _ => None,
-    };
-    let reason = if granted.is_none() {
-        Some("gateway_has_not_reported_investigation_grants")
-    } else if capabilities.is_none() {
-        Some("agent_has_not_reported_investigation_capabilities")
-    } else {
-        None
-    };
-    json!({
-        "agent_id": agent.agent_id,
-        "gateway_id": agent.gateway_id,
-        "hostname": agent.hostname,
-        "ip_addresses": agent.ip_addresses,
-        "reported_at": agent.last_seen_at,
-        "binding_status": binding.map(|binding| binding.status.clone()),
-        "binding_revision": binding.map(|binding| binding.revision),
-        "grant_reported": granted.is_some(),
-        "granted_topics": granted.unwrap_or_default(),
-        "capabilities_reported": capabilities.is_some(),
-        "capabilities": capabilities.unwrap_or_default(),
-        "usable_topics": usable.unwrap_or_default(),
-        "reason": reason,
-    })
+/// 网关上报的授权 + agent 自报能力 → 对第三方的授权视图。字段集合与 OpenAPI 的
+/// `OpenInvestigationAgentGrant` 一一对应；发现清单在此基础上再包一层 `AgentListItem`
+/// （对应 `OpenAgentView`）。
+///
+/// 为什么用结构体而不是 `json!`：开放面的 spec 是手写的，类型化视图让「少写一个字段」
+/// 在编译期或契约测试里就能被发现。
+#[derive(Debug, Serialize)]
+struct AgentGrantView {
+    agent_id: String,
+    gateway_id: String,
+    hostname: Option<String>,
+    ip_addresses: Option<Vec<String>>,
+    reported_at: DateTime,
+    binding_status: Option<String>,
+    binding_revision: Option<i64>,
+    grant_reported: bool,
+    granted_topics: Vec<String>,
+    capabilities_reported: bool,
+    capabilities: Vec<String>,
+    usable_topics: Vec<String>,
+    reason: Option<&'static str>,
+}
+
+impl AgentGrantView {
+    fn new(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord>) -> Self {
+        let manifest = agent.data_manifest.as_ref();
+        let granted = manifest.and_then(|manifest| manifest.investigation_granted.clone());
+        let capabilities =
+            manifest.and_then(|manifest| manifest.investigation_capabilities.clone());
+        let usable = match (&granted, &capabilities) {
+            (Some(granted), Some(capabilities)) => Some(
+                granted
+                    .iter()
+                    .filter(|topic| capabilities.iter().any(|capability| capability == *topic))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        let reason = if granted.is_none() {
+            Some("gateway_has_not_reported_investigation_grants")
+        } else if capabilities.is_none() {
+            Some("agent_has_not_reported_investigation_capabilities")
+        } else {
+            None
+        };
+        let grant_reported = granted.is_some();
+        let capabilities_reported = capabilities.is_some();
+        Self {
+            agent_id: agent.agent_id.clone(),
+            gateway_id: agent.gateway_id.clone(),
+            hostname: agent.hostname.clone(),
+            ip_addresses: agent.ip_addresses.clone(),
+            reported_at: agent.last_seen_at.clone(),
+            binding_status: binding.map(|binding| binding.status.clone()),
+            binding_revision: binding.map(|binding| binding.revision),
+            grant_reported,
+            granted_topics: granted.unwrap_or_default(),
+            capabilities_reported,
+            capabilities: capabilities.unwrap_or_default(),
+            usable_topics: usable.unwrap_or_default(),
+            reason,
+        }
+    }
+}
+
+/// 发现清单里的一条：授权视图 + 运行时 / 客户绑定字段。
+///
+/// 比 `/investigation-grants` 多出 `customer_id` / `version` / `status` / `health`：
+/// 发现接口要能直接回答「这是谁的机器、还活着吗」，不需要调用方再查一次。
+#[derive(Debug, Serialize)]
+struct AgentListItem {
+    #[serde(flatten)]
+    grant: AgentGrantView,
+    customer_id: Option<String>,
+    version: String,
+    status: String,
+    health: String,
+}
+
+impl AgentListItem {
+    fn new(agent: &StoredAgent, binding: Option<&GatewayCustomerBindingRecord>) -> Self {
+        Self {
+            grant: AgentGrantView::new(agent, binding),
+            customer_id: binding.map(|binding| binding.customer_id.clone()),
+            version: agent.version.clone(),
+            status: agent.status.clone(),
+            health: agent.health.clone(),
+        }
+    }
 }
 
 /// 下发入口的寻址：`customer_id + host_ip`，必须唯一命中（本期不做对象级授权）。
@@ -402,5 +617,54 @@ mod tests {
         advertised.sort_unstable();
         dispatch.sort_unstable();
         assert_eq!(advertised, dispatch, "capabilities 与下发词表漂移了");
+    }
+
+    /// 空白筛选值是错误，不是「不过滤」：否则 `?customer_id=` 会静默退化成全量查询。
+    #[test]
+    fn filters_reject_blanks_instead_of_ignoring_them() {
+        assert_eq!(non_empty(None, "customer_id"), Ok(None));
+        assert_eq!(
+            non_empty(Some("  cust-a "), "customer_id"),
+            Ok(Some("cust-a"))
+        );
+        assert!(non_empty(Some(""), "customer_id").is_err());
+        assert!(non_empty(Some("   "), "customer_id").is_err());
+    }
+
+    /// 运行时字段必须和 spec 一一对上：少写一个，按 spec 生成的客户端就拿不到。
+    /// 这是「spec 手写」的代价，用契约测试盯住。
+    #[test]
+    fn agent_list_view_matches_the_openapi_schema() {
+        let stored = agent(Some(vec!["en0 192.168.1.5/24"]));
+        let value = serde_json::to_value(AgentListItem::new(&stored, None)).expect("serialize");
+        assert_view_matches_schema(value, "OpenAgentView");
+    }
+
+    /// 授权视图（`/investigation-grants`）同样盯住：两个端点共用同一组授权字段。
+    #[test]
+    fn grant_view_matches_the_openapi_schema() {
+        let stored = agent(None);
+        let value = serde_json::to_value(AgentGrantView::new(&stored, None)).expect("serialize");
+        assert_view_matches_schema(value, "OpenInvestigationAgentGrant");
+    }
+
+    fn assert_view_matches_schema(value: serde_json::Value, schema_name: &str) {
+        let runtime: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        let document = crate::api::open_api_admin::openapi_document(None);
+        let declared: std::collections::BTreeSet<&str> = document["components"]["schemas"]
+            [schema_name]["properties"]
+            .as_object()
+            .expect("schema properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(runtime, declared, "{schema_name} 与运行时视图漂移了");
     }
 }

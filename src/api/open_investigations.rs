@@ -405,6 +405,11 @@ mod tests {
     /// 造一个带 `api` 凭据的验证器：直接写摘要表文件，
     /// `Peer::open` 启动时加载（只存 sha256，不依赖 cred 推送）。
     fn verifier_with(token: &str, agents: &[&str]) -> CredentialVerifier {
+        verifier_with_roles(token, &["api"], agents)
+    }
+
+    /// 造一个带任意角色的验证器（用来验证「只有 api 角色能进开放面」）。
+    fn verifier_with_roles(token: &str, roles: &[&str], agents: &[&str]) -> CredentialVerifier {
         let store_path = temp_path("credentials");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -416,7 +421,7 @@ mod tests {
                 "credential_id": "cred_open_1",
                 "digest": format!("sha256:{}", crate::infra::sha256_hex(token)),
                 "subject": "svc-siem",
-                "roles": ["api"],
+                "roles": roles,
                 "resources": { "agents": agents },
                 "audience": "wist-center",
                 "issued_at": now,
@@ -429,21 +434,34 @@ mod tests {
             "api",
             "investigation:run",
             "admin",
+            "read",
         ]))
         .expect("open peer");
         CredentialVerifier::new(peer)
     }
 
     fn test_state(verifier: CredentialVerifier) -> ApiState {
+        test_state_with_gateways(verifier, &[])
+    }
+
+    /// 同 `test_state`，但额外多造几台（没有 Agent、也没有绑定的）网关。
+    /// 用来覆盖跨网关列表 / 稳定排序 / `customer_id = null` 这些单网关用例碰不到的分支。
+    fn test_state_with_gateways(verifier: CredentialVerifier, extra_gateways: &[&str]) -> ApiState {
         let path = temp_path("store");
         let store = FileStore::new(&path);
-        store
-            .seed(&[GatewayCredentialSeed {
-                gateway_id: "gw-001".to_string(),
-                token: "tok-a".to_string(),
+        let mut seeds = vec![GatewayCredentialSeed {
+            gateway_id: "gw-001".to_string(),
+            token: "tok-a".to_string(),
+            expires_at: None,
+        }];
+        for (index, gateway_id) in extra_gateways.iter().enumerate() {
+            seeds.push(GatewayCredentialSeed {
+                gateway_id: (*gateway_id).to_string(),
+                token: format!("tok-extra-{index}"),
                 expires_at: None,
-            }])
-            .expect("seed");
+            });
+        }
+        store.seed(&seeds).expect("seed");
         let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(store);
         let artifact_store: std::sync::Arc<dyn crate::infra::ArtifactStore> =
             std::sync::Arc::new(LocalArtifactStore::new(
@@ -1082,5 +1100,268 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["agents"][0]["agent_id"], "agent-1");
         assert_eq!(body["denied"], 0);
+    }
+
+    /// 给 `gw-001` 再补一台 Agent（发现接口的分页 / 排序用例）。
+    async fn seed_second_agent(state: &ApiState) {
+        state
+            .store
+            .upsert_agent_status(
+                "gw-001",
+                &[StoredAgent {
+                    investigations: Vec::new(),
+                    agent_id: "agent-2".to_string(),
+                    gateway_id: "gw-001".to_string(),
+                    instance_id: "inst-2".to_string(),
+                    version: "0.31.0".to_string(),
+                    status: "offline".to_string(),
+                    health: "unknown".to_string(),
+                    memory_bytes: None,
+                    cpu_percent: None,
+                    admin_latency_ms: None,
+                    last_seen_at: DateTime::now(),
+                    node_id: None,
+                    hostname: Some("host-2".to_string()),
+                    ip_addresses: Some(vec!["en0 192.168.1.6/24".to_string()]),
+                    data_manifest: None,
+                }],
+            )
+            .await
+            .expect("seed second agent");
+    }
+
+    #[tokio::test]
+    async fn open_agents_lists_and_filters_agents() {
+        // 即使凭据只写了一部分 resources，本期开放面仅按 api 角色鉴权，两台都应返回。
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent_with(
+            &state,
+            Some(manifest(Some(vec!["disk", "load"]), Some(vec!["disk"]))),
+        )
+        .await;
+        seed_second_agent(&state).await;
+
+        // 无筛选：返回 gw-001 下两台 Agent，并带上运行时 / 客户绑定字段。
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["truncated"], false);
+        assert_eq!(body["agents"][0]["agent_id"], "agent-1");
+        assert_eq!(body["agents"][0]["customer_id"], "cust-a");
+        assert_eq!(body["agents"][0]["usable_topics"], json!(["disk"]));
+        assert_eq!(body["agents"][0]["version"], "0.31.0");
+        assert_eq!(body["agents"][0]["status"], "online");
+        assert_eq!(body["agents"][0]["health"], "healthy");
+        assert_eq!(body["agents"][1]["agent_id"], "agent-2");
+
+        // 单 customer_id 过滤 / 单 gateway_id 过滤都命中两台。
+        for uri in [
+            "/api/v1/open/agents?customer_id=cust-a",
+            "/api/v1/open/agents?gateway_id=gw-001",
+            "/api/v1/open/agents?customer_id=cust-a&gateway_id=gw-001",
+        ] {
+            let (status, body) = send(&state, Some("wcr_open"), None, "GET", uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body["total"], 2, "{uri}: {body}");
+        }
+
+        // 未知客户 / 未知网关：空列表（不是 404）。
+        for uri in [
+            "/api/v1/open/agents?customer_id=other-cust",
+            "/api/v1/open/agents?gateway_id=gw-404",
+        ] {
+            let (status, body) = send(&state, Some("wcr_open"), None, "GET", uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body["total"], 0, "{uri}: {body}");
+            assert_eq!(body["agents"], json!([]), "{uri}: {body}");
+        }
+
+        // limit 截断：total 仍是命中总数，truncated 标出还有更多。
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents?limit=1",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["agents"].as_array().expect("agents").len(), 1);
+
+        // 空白筛选 / 越界 limit 是 400：不能静默退化成全量查询。
+        for (uri, message) in [
+            ("/api/v1/open/agents?customer_id=", "customer_id"),
+            ("/api/v1/open/agents?gateway_id=%20", "gateway_id"),
+        ] {
+            let (status, body) = send(&state, Some("wcr_open"), None, "GET", uri, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_query", "{uri}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(message)),
+                "{uri}: {body}"
+            );
+        }
+        for uri in [
+            "/api/v1/open/agents?limit=0",
+            "/api/v1/open/agents?limit=1001",
+        ] {
+            let (status, body) = send(&state, Some("wcr_open"), None, "GET", uri, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_query", "{uri}: {body}");
+        }
+
+        // 归档网关是退役资产：不能把它的旧 Agent 当在线资产发给第三方。
+        state
+            .store
+            .set_gateway_archived("gw-001", Some(DateTime::now()))
+            .await
+            .expect("archive gateway");
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 0, "{body}");
+        assert_eq!(body["agents"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn open_agents_requires_api_role_and_keeps_cors_on_401() {
+        // 只有 read 角色 -> 403 investigation_role_required。
+        let state = test_state(verifier_with_roles("wcr_read", &["read"], &[]));
+        let (status, body) = send(
+            &state,
+            Some("wcr_read"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "investigation_role_required");
+
+        // 未带令牌 -> 401，且响应仍携带开放面 CORS 头。
+        let response = router_for(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/open/agents")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "*"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_agents_lists_across_gateways_and_handles_unbound() {
+        let state = test_state_with_gateways(verifier_with("wcr_open", &[]), &["gw-002"]);
+        seed_agent_with(&state, None).await; // gw-001 -> cust-a / agent-1
+        state
+            .store
+            .upsert_agent_status(
+                "gw-002",
+                &[StoredAgent {
+                    investigations: Vec::new(),
+                    agent_id: "agent-2".to_string(),
+                    gateway_id: "gw-002".to_string(),
+                    instance_id: "inst-2".to_string(),
+                    version: "0.31.0".to_string(),
+                    status: "online".to_string(),
+                    health: "healthy".to_string(),
+                    memory_bytes: None,
+                    cpu_percent: None,
+                    admin_latency_ms: None,
+                    last_seen_at: DateTime::now(),
+                    node_id: None,
+                    hostname: Some("host-2".to_string()),
+                    ip_addresses: Some(vec!["en0 192.168.1.6/24".to_string()]),
+                    data_manifest: None,
+                }],
+            )
+            .await
+            .expect("seed gw-002 agent");
+
+        // 跨网关按 gateway_id + agent_id 稳定排序；未绑定网关的 customer_id 是 null。
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["agents"][0]["gateway_id"], "gw-001");
+        assert_eq!(body["agents"][0]["customer_id"], "cust-a");
+        assert_eq!(body["agents"][1]["gateway_id"], "gw-002");
+        assert!(
+            body["agents"][1]["customer_id"].is_null(),
+            "未绑定网关的 customer_id 应该是 null: {body}"
+        );
+
+        // 绑定后按客户过滤只出该客户。
+        state
+            .store
+            .bind_gateway_customer("gw-002", "cust-b", 101, "admin")
+            .await
+            .expect("bind gw-002");
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents?customer_id=cust-b",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["agents"][0]["agent_id"], "agent-2");
+
+        // 归档 gw-002 后只剩 gw-001。
+        state
+            .store
+            .set_gateway_archived("gw-002", Some(DateTime::now()))
+            .await
+            .expect("archive gw-002");
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            "/api/v1/open/agents",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["agents"][0]["agent_id"], "agent-1");
     }
 }
