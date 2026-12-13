@@ -382,7 +382,7 @@ whole fleet. To narrow access, do not issue the `api` role.
 | `GET` | `/api/v1/open/agents?customer_id=&gateway_id=&limit=` | Discover managed agents (archived gateways excluded; `limit` defaults to 200 / max 1000, `truncated` flags a cut-off result). |
 | `GET` | `/api/v1/open/capabilities` | The platform's investigation topics (global). |
 | `GET` | `/api/v1/open/investigation-grants?customer_id=&host_ip=` | Resolve a host by customer + IP and return granted topics / capabilities / usable topics. |
-| `POST` | `/api/v1/open/investigations` | Dispatch one investigation. Requires `Idempotency-Key`. Body: `{ customer_id, host_ip, topic, external_ref? }`. Returns `202 { command_id, evidence: { service: "wist-field", cmd_id } }`. |
+| `POST` | `/api/v1/open/investigations` | Dispatch one investigation. Requires `Idempotency-Key`. Body: `{ customer_id, host_ip, topic, external_ref? }`. Returns `202 { command_id, evidence: { service: "wist-field", cmd_id } }`. With `?dry_run=true` it validates auth / idempotency key / topic / addressing / gwlinkd version and returns a `202 { dry_run: true, state: "validated", … }` receipt **without writing a command or enqueuing**. |
 | `GET` | `/api/v1/open/investigations/:command_id` | Dispatch receipt (`target`) + agent-reported task state. |
 | `GET` | `/api/v1/open/openapi.json` | Public OpenAPI 3.1 document (no token) for client generation / parameter checks. |
 
@@ -397,7 +397,10 @@ keyed by `command_id`). A credential without the role gets `403 investigation_ro
 that already branch on it).
 
 The console page **接口可用性** (`/interfaces`) reads `GET /api/v1/admin/open-api`: the center
-self-probes the open listener (loopback) and returns its OpenAPI 3.1 document.
+self-probes the open listener (loopback), checks the public TLS certificate by hostname (system
+trust chain + leaf expiry), and returns its OpenAPI 3.1 document. Its **执行自检** additionally
+calls `POST /api/v1/admin/open-api/exe` to exercise the read paths and the `dry_run` write path
+from the center itself.
 
 Contract: `wist-design/doc/design/center/open-investigation-api.md`.
 

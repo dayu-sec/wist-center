@@ -17,10 +17,16 @@
 //!
 //! 外部系统重试是常态：`Idempotency-Key` 必填，同一个 key 的同参数重试返回**原 `command_id`**，
 //! 不会在网关队列里多出一行。
+//!
+//! ## dry_run
+//!
+//! `?dry_run=true` 只做鉴权 / 幂等键 / 题面 / 寻址 / gwlinkd 版本校验，返回 202 形状但**不写命令、
+//! 不入队**。控制台「执行自检」用它验证写路径；第三方也可以拿它联调，能过 dry_run 的报文就是能
+//! 真正下发的报文。
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -68,6 +74,16 @@ pub struct OpenLaunchInvestigationRequest {
     pub external_ref: Option<String>,
 }
 
+/// `POST /api/v1/open/investigations?dry_run=true`
+///
+/// 只认这一个查询参数：只做校验、不写队列。请求体的形状与真实下发完全一致——
+/// 能过 dry_run 的报文就是能真正下发的报文。
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct OpenLaunchQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct EvidencePointer {
     service: &'static str,
@@ -104,6 +120,7 @@ pub async fn open_launch_investigation(
     State(state): State<ApiState>,
     client: PeerConnectInfo,
     headers: HeaderMap,
+    Query(query): Query<OpenLaunchQuery>,
     ApiJson(request): ApiJson<OpenLaunchInvestigationRequest>,
 ) -> Response {
     let client_key = rate_limit::client_key(client);
@@ -168,6 +185,32 @@ pub async fn open_launch_investigation(
             ),
         )
         .into_response();
+    }
+
+    // dry_run：走到这里说明鉴权、幂等键、题面、寻址、gwlinkd 版本都过了。
+    // 返回与真实下发同形的 202，但**不写命令、不入队**（`command_id` / `evidence` 刻意缺席，
+    // 避免调用方把自检结果当成一条真的任务）。
+    if query.dry_run {
+        log::info!(
+            "event=OpenInvestigationDryRunValidated subject={} agent_id={} gateway_id={} topic={}",
+            credential.subject,
+            agent_id,
+            gateway_id,
+            topic
+        );
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "dry_run": true,
+                "agent_id": agent_id,
+                "gateway_id": gateway_id,
+                "topic": topic,
+                "external_ref": external_ref,
+                "state": "validated",
+                "target": { "type": "gateway", "ids": [gateway_id] },
+            })),
+        )
+            .into_response();
     }
 
     // payload 只留「查什么」：`external_ref` 是中心侧对账字段，`wire_for` 不会把它带进网关 wire。
@@ -722,6 +765,78 @@ mod tests {
         seed_agent(&state).await;
         let (status, body) =
             send(&state, Some("wcr_open"), None, "POST", BASE, &launch_body()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "idempotency_key_required");
+    }
+
+    /// dry_run 走完鉴权 / 幂等键 / 题面 / 寻址 / gwlinkd 版本，但**不写命令**。
+    /// 单测的 `FileStore` 没有命令队列（真实下发会 503）；dry_run 能 202 才说明它真的绕过了写入。
+    #[tokio::test]
+    async fn dry_run_validates_without_writing_a_command() {
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent(&state).await;
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            Some("dry-1"),
+            "POST",
+            "/api/v1/open/investigations?dry_run=true",
+            &launch_body(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["state"], "validated");
+        assert!(body.get("command_id").is_none(), "{body}");
+        assert!(body.get("evidence").is_none(), "{body}");
+        let commands = state
+            .store
+            .list_commands(None, None, 10)
+            .await
+            .expect("list commands");
+        assert!(
+            commands.is_empty(),
+            "dry_run must not write commands: {commands:?}"
+        );
+    }
+
+    /// dry_run 不是「免校验」：寻址不存在仍然要 404。
+    #[tokio::test]
+    async fn dry_run_still_validates_addressing() {
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent(&state).await;
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            Some("dry-2"),
+            "POST",
+            "/api/v1/open/investigations?dry_run=true",
+            &json!({
+                "customer_id": "cust-a",
+                "host_ip": "10.0.0.99",
+                "topic": "disk"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "agent_not_found");
+    }
+
+    /// dry_run 与真实下发同口径：`Idempotency-Key` 仍然必填。
+    #[tokio::test]
+    async fn dry_run_still_requires_an_idempotency_key() {
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent(&state).await;
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "POST",
+            "/api/v1/open/investigations?dry_run=true",
+            &launch_body(),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["code"], "idempotency_key_required");
     }

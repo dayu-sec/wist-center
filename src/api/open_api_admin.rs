@@ -14,6 +14,8 @@
 //! 根本连不到，而中心自己一定连得到本机 listener。它**只收令牌、不收 URL / 方法** ——
 //! 调哪几条由本文件写死，否则管理面就成了“能替任何人打任意路径”的通用代理（那是真的洞）。
 
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -22,8 +24,13 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use x509_parser::certificate::X509Certificate;
+use x509_parser::prelude::FromDer;
 
 use super::{
     ApiState, PeerConnectInfo, admin_auth::require_admin_bearer, codes, error::ApiError,
@@ -42,7 +49,7 @@ pub async fn open_openapi_document(State(state): State<ApiState>) -> Response {
 
 /// `GET /api/v1/admin/open-api`（admin token）。
 ///
-/// 中心自己**回环**探活开放面（listener + 调查路由），并把 spec 一并返回；
+/// 中心自己**回环**探活开放面（listener + 调查路由 + 对外 TLS 证书），并把 spec 一并返回；
 /// 页面据此渲染接口清单与可用性，不依赖浏览器能直连开放面。
 pub async fn admin_open_api(
     State(state): State<ApiState>,
@@ -75,10 +82,10 @@ pub async fn admin_open_api(
     .into_response()
 }
 
-/// 两条探活：listener 起没起、调查路由挂没挂（并确认鉴权闸在工作）。
+/// 三条探活：listener 起没起、调查路由挂没挂（并确认鉴权闸在工作）、对外证书能不能过。
 ///
-/// 探活是**回环**发起的：外部系统可能连不到开放面（防火墙 / NAT），
-/// 但中心自己一定连得到本机 listener。
+/// 前两条是**回环**发起的：外部系统可能连不到开放面（防火墙 / NAT），
+/// 但中心自己一定连得到本机 listener；TLS 那条按对外主机名校验证书，连接同样由中心发起。
 async fn probe_open_face(state: &ApiState, open_addr: &str, checked_at_ms: i64) -> Vec<Value> {
     let scheme =
         if state.config.server_cert_path.is_some() && state.config.server_key_path.is_some() {
@@ -113,27 +120,24 @@ async fn probe_open_face(state: &ApiState, open_addr: &str, checked_at_ms: i64) 
         }
     };
 
-    let version = probe(&client, &format!("{base}/api/v1/version"), Expect::Ok).await;
-    let investigate = probe(
-        &client,
-        &format!("{base}/api/v1/open/investigations/probe"),
-        Expect::MissingToken,
-    )
-    .await;
+    let version_url = format!("{base}/api/v1/version");
+    let investigate_url = format!("{base}/api/v1/open/investigations/probe");
+    // 三条探活互不依赖：并行发起，页面最多等单条超时，而不是串行累加。
+    let (version, investigate, tls) = tokio::join!(
+        probe(&client, &version_url, Expect::Ok),
+        probe(&client, &investigate_url, Expect::MissingToken),
+        probe_tls(state, open_addr, checked_at_ms),
+    );
 
     vec![
-        probe_entry(
-            &LISTENER_PROBE,
-            format!("{base}/api/v1/version"),
-            version,
-            checked_at_ms,
-        ),
+        probe_entry(&LISTENER_PROBE, version_url, version, checked_at_ms),
         probe_entry(
             &INVESTIGATION_PROBE,
-            format!("{base}/api/v1/open/investigations/probe"),
+            investigate_url,
             investigate,
             checked_at_ms,
         ),
+        tls,
     ]
 }
 
@@ -252,6 +256,12 @@ const INVESTIGATION_PROBE: ProbeSpec = ProbeSpec {
     covers: "路由挂载 / Bearer 鉴权闸",
 };
 
+const TLS_PROBE: ProbeSpec = ProbeSpec {
+    id: "open_tls",
+    label: "对外 TLS 证书",
+    covers: "证书链 / 主机名 / 到期时间",
+};
+
 fn probe_entry(spec: &ProbeSpec, url: String, outcome: ProbeOutcome, checked_at_ms: i64) -> Value {
     json!({
         "id": spec.id,
@@ -275,6 +285,334 @@ fn loopback_host_port(addr: &str) -> String {
         return format!("127.0.0.1:{port}");
     }
     addr.to_string()
+}
+
+// ── 对外 TLS：证书链 / 主机名 / 到期时间 ───────────────────────────────────
+
+/// 对外 TLS：按 `server.open_public_url` 的主机名做 SNI，直连 listener 完成一次
+/// **开启证书校验**的握手，并单独读一次叶证书拿到期时间。
+///
+/// 为什么不用现有探活客户端：那条链吃自签证书（`danger_accept_invalid_certs`），
+/// 只能证明 listener 活着，证明不了第三方能连——证书过期 / 主机名不对 / 根不受信
+/// 恰恰是开放面最典型的现场故障。
+async fn probe_tls(state: &ApiState, open_addr: &str, checked_at_ms: i64) -> Value {
+    let public_url = state.config.open_public_url.as_deref();
+    let display_url = public_url
+        .map(|base| format!("{}/api/v1/version", base.trim_end_matches('/')))
+        .unwrap_or_else(|| "https://<开放面地址>/api/v1/version".to_string());
+
+    let Some(base) = public_url else {
+        return probe_entry(
+            &TLS_PROBE,
+            display_url,
+            ProbeOutcome {
+                status: "not_configured",
+                latency_ms: None,
+                detail: "未配置 server.open_public_url，无法按对外主机名校验证书".to_string(),
+            },
+            checked_at_ms,
+        );
+    };
+    if base.starts_with("http://") {
+        return probe_entry(
+            &TLS_PROBE,
+            display_url,
+            ProbeOutcome {
+                status: "unavailable",
+                latency_ms: None,
+                detail: "对外地址是 http://，第三方会明文发送 Bearer 令牌；请改用 https 并配置证书"
+                    .to_string(),
+            },
+            checked_at_ms,
+        );
+    }
+    if !(state.config.server_cert_path.is_some() && state.config.server_key_path.is_some()) {
+        return probe_entry(
+            &TLS_PROBE,
+            display_url,
+            ProbeOutcome {
+                // 不是故障：中心没有可校验证书的 listener（TLS 可能在 LB 终止）。
+                status: "not_verified",
+                latency_ms: None,
+                detail:
+                    "开放面 listener 未启用 TLS（TLS 可能在负载均衡终止，中心无法回环校验证书）"
+                        .to_string(),
+            },
+            checked_at_ms,
+        );
+    }
+    let Some(host) = host_of_public_url(base) else {
+        return probe_entry(
+            &TLS_PROBE,
+            display_url,
+            ProbeOutcome {
+                status: "unavailable",
+                latency_ms: None,
+                detail: format!("无法从 server.open_public_url 解析主机名：{base}"),
+            },
+            checked_at_ms,
+        );
+    };
+    let Some(listener) = listener_socket(open_addr) else {
+        return probe_entry(
+            &TLS_PROBE,
+            display_url,
+            ProbeOutcome {
+                status: "unavailable",
+                latency_ms: None,
+                detail: format!("无法从 server.open_addr 解析出可连接的监听地址：{open_addr}"),
+            },
+            checked_at_ms,
+        );
+    };
+
+    let started = Instant::now();
+    // 详情（不校验证书，只读叶证书）与有效性（系统信任链 + 主机名）互不依赖，并行发起。
+    let (meta, verify) = tokio::join!(
+        tls_certificate_metadata(&host, listener, PROBE_TIMEOUT),
+        verify_tls_handshake(&host, listener, PROBE_TIMEOUT),
+    );
+    let latency = started.elapsed().as_millis() as u64;
+
+    let outcome = match (verify, meta) {
+        (Ok(_), Ok(meta)) => {
+            let days = days_until(meta.not_after_ts);
+            if days < 0 {
+                ProbeOutcome {
+                    status: "unavailable",
+                    latency_ms: Some(latency),
+                    detail: format!("证书已过期：{}", cert_label(&meta)),
+                }
+            } else if days <= 30 {
+                ProbeOutcome {
+                    status: "warning",
+                    latency_ms: Some(latency),
+                    detail: format!("证书校验通过，但 {days} 天后到期：{}", cert_label(&meta)),
+                }
+            } else {
+                ProbeOutcome {
+                    status: "ok",
+                    latency_ms: Some(latency),
+                    detail: format!("证书校验通过（系统信任链 / 主机名）；{}", cert_label(&meta)),
+                }
+            }
+        }
+        (Ok(_), Err(meta_err)) => ProbeOutcome {
+            status: "ok",
+            latency_ms: Some(latency),
+            detail: format!("证书校验通过（系统信任链 / 主机名）；未能读取证书详情：{meta_err}"),
+        },
+        (Err(verify_err), Ok(meta)) => ProbeOutcome {
+            status: "unavailable",
+            latency_ms: Some(latency),
+            detail: format!(
+                "证书校验失败（若为内网 CA，请确认第三方是否信任）：{verify_err}；{}",
+                cert_label(&meta)
+            ),
+        },
+        (Err(verify_err), Err(meta_err)) => ProbeOutcome {
+            status: "unavailable",
+            latency_ms: Some(latency),
+            detail: format!("TLS 校验失败：{verify_err}；证书读取失败：{meta_err}"),
+        },
+    };
+    probe_entry(&TLS_PROBE, display_url, outcome, checked_at_ms)
+}
+
+/// 从 `http(s)://host[:port][/...]` 里取主机名；IPv6 去掉方括号。
+fn host_of_public_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // 去掉 `user:pass@`（开放面的对外地址不应该带，但别让解析炸掉）。
+    let authority = authority.rsplit('@').next()?;
+    if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']')?;
+        return Some(inner[..end].to_string());
+    }
+    let host = authority.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// listener 的**可连接地址**：通配绑定回环，具体 IP 原样用。
+fn listener_socket(addr: &str) -> Option<SocketAddr> {
+    loopback_host_port(addr).parse().ok()
+}
+
+/// 一条**开启证书校验**的请求：系统信任链 + 主机名都要过。
+///
+/// URL 里用对外主机名（SNI / Host），DNS 用 `resolve` 覆盖到 listener 的地址与端口——
+/// 这样证书按第三方看到的名字校验，连接却仍在本机完成。
+async fn verify_tls_handshake(
+    host: &str,
+    listener: SocketAddr,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .resolve(host, listener)
+        .build()
+        .map_err(|err| format!("client: {err}"))?;
+    let url = format!(
+        "https://{}:{}/api/v1/version",
+        url_host(host),
+        listener.port()
+    );
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| error_chain(&err))?;
+    Ok(response.status().as_u16())
+}
+
+/// IPv6 字面量在 URL 里要加方括号。
+fn url_host(host: &str) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(ip) if ip.is_ipv6() => format!("[{host}]"),
+        _ => host.to_string(),
+    }
+}
+
+#[derive(Debug)]
+struct CertMeta {
+    subject: String,
+    issuer: String,
+    not_after_ts: i64,
+}
+
+/// 只读叶证书：这条连接**不发送业务数据**，所以用接受任意证书的验证器；
+/// 真正的信任判定由并行的 `verify_tls_handshake` 负责。
+async fn tls_certificate_metadata(
+    host: &str,
+    listener: SocketAddr,
+    timeout: Duration,
+) -> Result<CertMeta, String> {
+    // 服务端启动时已经装过；单测 / 未走启动路径时兜底，避免 `builder()` 拿不到 provider。
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|err| format!("server name {host:?}: {err}"))?;
+    let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(listener))
+        .await
+        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|err| format!("connect {listener}: {err}"))?;
+    let tls = tokio::time::timeout(timeout, connector.connect(server_name, stream))
+        .await
+        .map_err(|_| "TLS handshake timeout".to_string())?
+        .map_err(|err| format!("TLS handshake: {err}"))?;
+    let certificates = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .ok_or("server sent no certificate")?;
+    let leaf = certificates
+        .first()
+        .ok_or("server sent an empty certificate chain")?;
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref())
+        .map_err(|err| format!("parse certificate: {err}"))?;
+    Ok(CertMeta {
+        subject: cert.subject().to_string(),
+        issuer: cert.issuer().to_string(),
+        not_after_ts: cert.validity().not_after.timestamp(),
+    })
+}
+
+/// 只用于读证书，**不做信任判定**。
+#[derive(Debug)]
+struct AcceptAnyCertificate;
+
+impl ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// 把 reqwest 的错误链摊平：证书错误经常藏在 source 里。
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(inner) = source {
+        let piece = inner.to_string();
+        if !piece.is_empty() && !text.contains(&piece) {
+            text.push_str(": ");
+            text.push_str(&piece);
+        }
+        source = inner.source();
+    }
+    text
+}
+
+fn cert_label(meta: &CertMeta) -> String {
+    format!(
+        "subject={} issuer={} 到期={}（{}）",
+        meta.subject,
+        meta.issuer,
+        not_after_label(meta.not_after_ts),
+        days_label(meta.not_after_ts)
+    )
+}
+
+fn not_after_label(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|value| value.to_rfc3339())
+        .unwrap_or_else(|| timestamp.to_string())
+}
+
+fn days_until(timestamp: i64) -> i64 {
+    (timestamp - chrono::Utc::now().timestamp()) / 86_400
+}
+
+fn days_label(timestamp: i64) -> String {
+    let days = days_until(timestamp);
+    if days < 0 {
+        format!("已过期 {} 天", -days)
+    } else {
+        format!("{days} 天后到期")
+    }
 }
 
 // ── 「执行」：拿一把第三方令牌，回环真调一次 ────────────────────────────
@@ -361,17 +699,25 @@ pub async fn admin_open_api_exe(
         }
     };
 
-    let mut results = Vec::with_capacity(5);
+    // 样机取库里第一台「客户绑定 + 上报过 IP」的 Agent；grants 与 dry_run 共用。
+    let sample = sample_customer_host(&state).await;
+
+    let mut results = Vec::with_capacity(6);
 
     // 1) 带令牌：题面清单。这一关只验「令牌 + 角色」。
     results.push(
         run_exe(
             &client,
-            "capabilities",
-            "调查题面清单",
-            &format!("{base}/api/v1/open/capabilities"),
-            Some(token),
-            200,
+            ExeCall {
+                id: "capabilities",
+                label: "调查题面清单",
+                method: "GET",
+                url: format!("{base}/api/v1/open/capabilities"),
+                token: Some(token),
+                expect: 200,
+                body: None,
+                idempotency_key: None,
+            },
         )
         .await,
     );
@@ -380,31 +726,41 @@ pub async fn admin_open_api_exe(
     results.push(
         run_exe(
             &client,
-            "agents",
-            "Agent 清单（发现）",
-            &format!("{base}/api/v1/open/agents"),
-            Some(token),
-            200,
+            ExeCall {
+                id: "agents",
+                label: "Agent 清单（发现）",
+                method: "GET",
+                url: format!("{base}/api/v1/open/agents"),
+                token: Some(token),
+                expect: 200,
+                body: None,
+                idempotency_key: None,
+            },
         )
         .await,
     );
 
-    // 3) 带令牌：按「客户 + 主机 IP」查授权。样机取库里第一台，拼不出参数就明说跳过。
-    match sample_customer_host(&state).await {
+    // 3) 带令牌：按「客户 + 主机 IP」查授权。拼不出参数就明说跳过。
+    match sample.as_ref() {
         Some((customer_id, host_ip)) => {
             let url = format!(
                 "{base}/api/v1/open/investigation-grants?customer_id={}&host_ip={}",
-                query_encode(&customer_id),
-                query_encode(&host_ip)
+                query_encode(customer_id),
+                query_encode(host_ip)
             );
             results.push(
                 run_exe(
                     &client,
-                    "grants",
-                    "按客户 + 主机 IP 查授权",
-                    &url,
-                    Some(token),
-                    200,
+                    ExeCall {
+                        id: "grants",
+                        label: "按客户 + 主机 IP 查授权",
+                        method: "GET",
+                        url,
+                        token: Some(token),
+                        expect: 200,
+                        body: None,
+                        idempotency_key: None,
+                    },
                 )
                 .await,
             );
@@ -422,28 +778,80 @@ pub async fn admin_open_api_exe(
         })),
     }
 
-    // 4) 带令牌：读一个不存在的命令 —— 404 说明鉴权过了，401 说明令牌不行。
+    // 4) 带令牌：写路径 dry_run —— 覆盖 POST 的鉴权 / 幂等键 / 题面 / 寻址 / gwlinkd 版本，
+    //    但**不入队**。这是自检里唯一能验证「真正下发那条路」的检查。
+    match sample.as_ref() {
+        Some((customer_id, host_ip)) => {
+            let topic = super::open_lookup::known_topics()
+                .into_iter()
+                .next()
+                .unwrap_or("disk");
+            let body = json!({
+                "customer_id": customer_id,
+                "host_ip": host_ip,
+                "topic": topic,
+            });
+            let result = run_exe(
+                &client,
+                ExeCall {
+                    id: "dry_run",
+                    label: "写路径校验（dry_run，不入队）",
+                    method: "POST",
+                    url: format!("{base}/api/v1/open/investigations?dry_run=true"),
+                    token: Some(token),
+                    expect: 202,
+                    body: Some(body),
+                    idempotency_key: Some("self-check-dry-run"),
+                },
+            )
+            .await;
+            results.push(skip_unsupported_sample(result));
+        }
+        None => results.push(json!({
+            "id": "dry_run",
+            "label": "写路径校验（dry_run，不入队）",
+            "method": "POST",
+            "path": "/api/v1/open/investigations?dry_run=true",
+            "expect": 202,
+            "http_status": Value::Null,
+            "ok": Value::Null,
+            "detail": "跳过：库里没有「客户绑定 + 上报过 IP」的 Agent，拼不出寻址参数",
+            "body": Value::Null,
+        })),
+    }
+
+    // 5) 带令牌：读一个不存在的命令 —— 404 说明鉴权过了，401 说明令牌不行。
     results.push(
         run_exe(
             &client,
-            "status",
-            "任务状态（不存在的 id）",
-            &format!("{base}/api/v1/open/investigations/{MISSING_COMMAND_ID}"),
-            Some(token),
-            404,
+            ExeCall {
+                id: "status",
+                label: "任务状态（不存在的 id）",
+                method: "GET",
+                url: format!("{base}/api/v1/open/investigations/{MISSING_COMMAND_ID}"),
+                token: Some(token),
+                expect: 404,
+                body: None,
+                idempotency_key: None,
+            },
         )
         .await,
     );
 
-    // 5) 基线：不带令牌 —— 401 才能证明鉴权闸在工作。
+    // 6) 基线：不带令牌 —— 401 才能证明鉴权闸在工作。
     results.push(
         run_exe(
             &client,
-            "no_token",
-            "不带令牌（基线）",
-            &format!("{base}/api/v1/open/capabilities"),
-            None,
-            401,
+            ExeCall {
+                id: "no_token",
+                label: "不带令牌（基线）",
+                method: "GET",
+                url: format!("{base}/api/v1/open/capabilities"),
+                token: None,
+                expect: 401,
+                body: None,
+                idempotency_key: None,
+            },
         )
         .await,
     );
@@ -458,21 +866,57 @@ pub async fn admin_open_api_exe(
     .into_response()
 }
 
-/// 一条固定调用：GET + 固定路径，看状态码是否等于预期。
+/// 一条固定调用：方法 + 固定路径 + 可选请求体 / 幂等键，看状态码是否等于预期。
 ///
 /// 令牌只进请求头，**不进返回值、不进日志**（`detail` 里只有状态码与路径）。
-async fn run_exe(
-    client: &reqwest::Client,
+struct ExeCall<'a> {
     id: &'static str,
     label: &'static str,
-    url: &str,
-    token: Option<&str>,
+    method: &'static str,
+    url: String,
+    token: Option<&'a str>,
     expect: u16,
-) -> Value {
+    body: Option<Value>,
+    idempotency_key: Option<&'a str>,
+}
+
+/// 样机只是「库里第一台」：它的网关可能太旧，dry_run 会 409。这不是开放面故障，
+/// 如实标「跳过」，别让自检因为随机样机亮红灯。
+fn skip_unsupported_sample(mut result: Value) -> Value {
+    let unsupported = result["http_status"] == 409
+        && result["body"]["error"]["code"] == codes::AGENT_INVESTIGATE_UNSUPPORTED;
+    if unsupported {
+        result["ok"] = Value::Null;
+        result["detail"] = Value::String("跳过：样机网关的 gwlinkd 版本不支持调查下发".to_string());
+    }
+    result
+}
+
+async fn run_exe(client: &reqwest::Client, call: ExeCall<'_>) -> Value {
+    let ExeCall {
+        id,
+        label,
+        method,
+        url,
+        token,
+        expect,
+        body,
+        idempotency_key,
+    } = call;
     let started = Instant::now();
-    let mut request = client.get(url);
+    let mut request = if method.eq_ignore_ascii_case("POST") {
+        client.post(&url)
+    } else {
+        client.get(&url)
+    };
     if let Some(token) = token {
         request = request.bearer_auth(token);
+    }
+    if let Some(key) = idempotency_key {
+        request = request.header("idempotency-key", key);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
     }
     match request.send().await {
         Ok(response) => {
@@ -483,16 +927,16 @@ async fn run_exe(
             json!({
                 "id": id,
                 "label": label,
-                "method": "GET",
-                "path": path_of(url),
+                "method": method,
+                "path": path_of(&url),
                 "expect": expect,
                 "http_status": status,
                 "ok": ok,
                 "latency_ms": latency,
                 "detail": if ok {
-                    format!("GET {} → {status}（符合预期）", path_of(url))
+                    format!("{method} {} → {status}（符合预期）", path_of(&url))
                 } else {
-                    format!("GET {} → {status}（预期 {expect}）", path_of(url))
+                    format!("{method} {} → {status}（预期 {expect}）", path_of(&url))
                 },
                 "body": body_view(&raw),
             })
@@ -502,13 +946,13 @@ async fn run_exe(
             json!({
                 "id": id,
                 "label": label,
-                "method": "GET",
-                "path": path_of(url),
+                "method": method,
+                "path": path_of(&url),
                 "expect": expect,
                 "http_status": Value::Null,
                 "ok": false,
                 "latency_ms": latency,
-                "detail": format!("GET {} 失败：{err}", path_of(url)),
+                "detail": format!("{method} {} 失败：{err}", path_of(&url)),
                 "body": Value::Null,
             })
         }
@@ -717,7 +1161,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
             "/api/v1/open/investigations": {
                 "post": {
                     "summary": "发起一次调查",
-                    "description": "按「客户 + 主机 IP」寻址：三个业务字段全部必填。中心铸 command_id 并投到网关队列；必须带 Idempotency-Key，同 key 同参数重试返回原 command_id。",
+                    "description": "按「客户 + 主机 IP」寻址：三个业务字段全部必填。中心铸 command_id 并投到网关队列；必须带 Idempotency-Key，同 key 同参数重试返回原 command_id。`?dry_run=true` 只做鉴权 / 幂等键 / 题面 / 寻址 / gwlinkd 版本校验，返回 202 形状但不写命令、不入队。",
                     "tags": ["investigation"],
                     "parameters": [
                         {
@@ -726,6 +1170,13 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                             "required": true,
                             "description": "调用方生成的幂等键（≤128 字节）",
                             "schema": { "type": "string" }
+                        },
+                        {
+                            "name": "dry_run",
+                            "in": "query",
+                            "required": false,
+                            "description": "true = 只做校验、返回 202 形状但不入队（自检 / 联调用）；默认 false",
+                            "schema": { "type": "boolean", "default": false }
                         }
                     ],
                     "requestBody": {
@@ -744,8 +1195,11 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                     },
                     "responses": {
                         "202": {
-                            "description": "已受理（只代表网关队列收到，不代表 agentd 已执行）",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OpenLaunchInvestigationResponse" } } }
+                            "description": "已受理（只代表网关队列收到，不代表 agentd 已执行）；dry_run=true 时返回校验形状，不含 command_id / evidence",
+                            "content": { "application/json": { "schema": { "oneOf": [
+                                { "$ref": "#/components/schemas/OpenLaunchInvestigationResponse" },
+                                { "$ref": "#/components/schemas/OpenLaunchInvestigationDryRun" }
+                            ] } } }
                         },
                         "400": {
                             "description": "题面不合法，或缺 Idempotency-Key",
@@ -972,6 +1426,25 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "evidence": { "$ref": "#/components/schemas/EvidencePointer" }
                     }
                 },
+                "OpenLaunchInvestigationDryRun": {
+                    "type": "object",
+                    "description": "dry_run=true 的 202 回执：只证明报文能通过校验，不代表任务已下发。",
+                    "properties": {
+                        "dry_run": { "type": "boolean", "enum": [true] },
+                        "agent_id": { "type": "string" },
+                        "gateway_id": { "type": "string" },
+                        "topic": { "type": "string" },
+                        "external_ref": { "type": ["string", "null"] },
+                        "state": { "type": "string", "enum": ["validated"] },
+                        "target": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string" },
+                                "ids": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    }
+                },
                 "OpenInvestigationStatus": {
                     "type": "object",
                     "properties": {
@@ -1117,5 +1590,114 @@ mod tests {
                 "/api/v1/open/investigations/{command_id}",
             ]
         );
+    }
+
+    /// dry_run 是契约的一部分：查询参数与返回形状都要在 spec 里，
+    /// 否则控制台 / 第三方按文档生成的客户端会漏掉它。
+    #[test]
+    fn the_spec_documents_dry_run_and_its_shape() {
+        let document = openapi_document(None);
+        let parameters = document["paths"]["/api/v1/open/investigations"]["post"]["parameters"]
+            .as_array()
+            .expect("parameters");
+        let dry_run = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == "dry_run")
+            .expect("dry_run parameter");
+        assert_eq!(dry_run["in"], "query");
+        assert_eq!(dry_run["schema"]["type"], "boolean");
+        assert_eq!(
+            document["components"]["schemas"]["OpenLaunchInvestigationDryRun"]["properties"]["state"]
+                ["enum"],
+            json!(["validated"])
+        );
+    }
+
+    #[test]
+    fn public_url_and_listener_helpers_cover_the_shapes_we_accept() {
+        assert_eq!(
+            host_of_public_url("https://open.example.com").as_deref(),
+            Some("open.example.com")
+        );
+        assert_eq!(
+            host_of_public_url("https://open.example.com:443/path").as_deref(),
+            Some("open.example.com")
+        );
+        assert_eq!(
+            host_of_public_url("https://user:pass@open.example.com:443").as_deref(),
+            Some("open.example.com")
+        );
+        assert_eq!(
+            host_of_public_url("https://[2001:db8::1]:443").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(host_of_public_url("ftp://open.example.com"), None);
+        assert_eq!(
+            listener_socket("0.0.0.0:3104")
+                .map(|addr| addr.to_string())
+                .as_deref(),
+            Some("127.0.0.1:3104")
+        );
+        assert_eq!(
+            listener_socket("[::]:3104")
+                .map(|addr| addr.to_string())
+                .as_deref(),
+            Some("127.0.0.1:3104")
+        );
+        assert_eq!(
+            listener_socket("10.0.0.5:3104")
+                .map(|addr| addr.to_string())
+                .as_deref(),
+            Some("10.0.0.5:3104")
+        );
+    }
+
+    #[test]
+    fn expiry_labels_are_human_readable() {
+        let now = chrono::Utc::now().timestamp();
+        assert!(days_label(now + 10 * 86_400).contains("10 天后到期"));
+        assert!(days_label(now - 2 * 86_400).contains("已过期"));
+        assert!(!not_after_label(now).is_empty());
+    }
+
+    /// 自签证书：详情读得到，但系统信任链不认 —— 两条链路必须分开。
+    /// 这条测试防的是「能握手 = 证书有效」的误报。
+    #[tokio::test]
+    async fn tls_metadata_and_verification_are_separate() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["open.example.com".to_string()])
+                .expect("self-signed cert");
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // 两次：一次读详情（不校验证书），一次做系统信任链校验。
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+
+        let meta = tls_certificate_metadata("open.example.com", addr, Duration::from_secs(2))
+            .await
+            .expect("metadata");
+        assert!(!meta.subject.is_empty(), "{meta:?}");
+        assert!(meta.not_after_ts > chrono::Utc::now().timestamp());
+
+        let verify = verify_tls_handshake("open.example.com", addr, Duration::from_secs(2)).await;
+        assert!(verify.is_err(), "self-signed must not verify: {verify:?}");
+
+        let _ = server.await;
     }
 }
