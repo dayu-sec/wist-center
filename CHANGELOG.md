@@ -5,6 +5,29 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.44.0-alpha] - 2026-12-13
+
+**开放面增强：Agent 发现、TLS 证书自检、写路径 dry_run。**
+
+### 新增
+
+- `GET /api/v1/open/agents?customer_id=&gateway_id=&limit=`：发现当前可见的 Agent
+  （已归档网关不返回；`limit` 默认 200 / 上限 1000，`truncated` 标出截断）。
+- `POST /api/v1/open/investigations?dry_run=true`：只做鉴权 / 幂等键 / 题面 / 寻址 /
+  gwlinkd 版本校验，返回 `202 { dry_run: true, state: "validated", … }`，
+  **不写命令、不入队**。能过 dry_run 的报文就是能真正下发的报文。
+  ⚠ 旧中心会忽略未知查询参数并真的下发；调用方应先从 `/api/v1/open/openapi.json`
+  确认 spec 里有 `dry_run` 再用。
+- 控制台「接口状态」新增第三条探活「对外 TLS 证书」：按 `server.open_public_url` 的主机名做
+  SNI、用系统信任链校验证书，并报告 subject / issuer / 到期时间；30 天内到期标「将到期」。
+  对外地址是 `http://` 或 listener 未启用 TLS（TLS 在 LB 终止）时明确报出来。
+- 控制台「执行自检」新增写路径 `dry_run`（期望 `202`）。当前自检项为 6 条：题面清单 /
+  Agent 清单 / 按客户 + IP 查授权 / dry_run / 不存在的命令 / 不带令牌基线。
+
+### 变更
+
+- 三条探活并行发起（listener / 调查路由 / TLS），页面最多等单条超时，不再串行累加。
+
 ## [0.43.0-alpha] - 2026-12-10
 
 **开放面的「执行」搬到中心：新增 `POST /api/v1/admin/open-api/exe`。**
