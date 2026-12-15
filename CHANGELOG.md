@@ -5,6 +5,49 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.45.0-alpha] - 2026-12-16
+
+**安装包来源：Hub 优先。**
+
+### 新增
+
+- `[packages.hub]`（`base_url` + `token`）：配置后 `/api/v1/admin/package-sources/latest`
+  **优先**调 Hub 开放面 `GET /open/v1/components/{component}/downloads`，一次拿到最新版本与制品
+  （`file` / `sha256` / `platform` / 下载地址）；Hub 失败或无可用包时回退 GitHub / COS。
+  显式 `?source=hub` 不回退，失败返回 502 并带 Hub 错误码 / message。
+- `POST /api/v1/admin/hub/resolve`（`{component, version?, target?}`）：按 wist-hub 查询指定版本（缺省最新），
+  返回与 GitHub / COS 解析同形的 `{version, assets}`，供录入页「wist-hub」来源页签一键填充。
+- `package-sources/latest` 新增 `target` 参数（`txc-cn` / `txc-hk` / `ali-cn` / `ali-hk` / `aws-cn` / `aws-hk`）；
+  `GET /api/v1/admin/package-sources` 的 `hub` 对象返回支持的 `targets` 列表。
+- 显式 `source=hub` 下组件 / 版本 / target 没有可用包时返回 200 空结果（`version: ""`、`assets: []`），
+  不再报 502；调用页保持表单为空。
+- Hub 返回版本与基准相同时（`up_to_date: true`）仍保留 `assets`（下载地址 / sha256），
+  供录入页填入表单核对。
+- 组件未配置在 `[[packages.sources]]` 时，只要配了 `[packages.hub]` 仍可直接从 Hub 探测；
+  只有 Hub 一个来源且无数据时按空结果处理（不再 404）。
+- `source` 参数新增 `hub`；缺省从「固定 GitHub 先」改为「只尝试已配置来源，顺序 Hub → GitHub → COS」
+  （同时修复只有 COS 的组件不传 `source` 时报 400 的问题）。
+- `GET /api/v1/admin/package-sources` 响应新增 `hub: { base_url }`（**不返回 token**）。
+- `artifact_url` 使用 Hub 接口返回的下载地址（`packages[].url`，预签名对象存储地址），
+  而非接口地址 `/open/v1/download/...`；该字段缺失时回落稳定下载入口。
+- 发布下载 worker 仍支持 Hub 稳定下载链接（`/open/v1/download/...` 或 `/api/downloads/...`）：
+  带 `Authorization: Bearer` 取件，302 后自动**去掉令牌**跟到对象存储。
+- 知识库 `.sig` 旁文件 URL 拼后缀时保留 query（`<url>.sig` → 路径加 `.sig` 再拼 query）。
+
+### 变更
+
+- CI：发布镜像不再双推腾讯云 TCR，`release.yml` / `compose-manifest.yml` 只推送 ghcr.io。
+
+### 配置
+
+- `packages.hub.base_url` 填 Hub 控制台「接口清单」页的只读「调用基地址」（Hub `[open].public_base_url`）；
+  也接受控制台入口 `.../api`（按管理面解析，token 需 admin 角色）。`base_url` 与 `token` 必须成对配置。
+
+### 修复
+
+- `[packages.hub]` 的 `base_url` / `token` / `ca_file` 支持 `${SEC_...}` 占位符展开
+  （此前未加入 `expand_raw_env`，令牌会被当作字面量导致 Hub 401）。
+
 ## [0.44.0-alpha] - 2026-12-13
 
 **开放面增强：Agent 发现、TLS 证书自检、写路径 dry_run。**
