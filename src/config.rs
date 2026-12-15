@@ -168,6 +168,9 @@ pub struct CenterConfig {
     /// 安装包来源（`[packages.sources]`）：录入页据此把「版本号」拼成 GitHub Release 地址 / COS 路径，
     /// 做 URL 探测后一键填充。只存**位置**，不存凭据（COS 制品牌公有读）。
     pub package_sources: Vec<PackageSourceConfig>,
+    /// Hub 软件源（`[packages.hub]`）：配置后最新版本探测优先查 Hub，失败回退 GitHub / COS。
+    /// `token` 只用于服务端取数/下载，不回显、不进日志。
+    pub package_hub: Option<PackageHubConfig>,
     /// 控制中心 CA 证书内容（control-center.pem，信任根）——分发给 Gateway 作为
     /// control_center.trust_bundle。来源：配置文件的 `security.ca_cert_path` 或
     /// `WARP_INSIGHT_CENTER_CA_CERT_PATH`，默认 `<配置目录>/ca/control-center.pem`；
@@ -423,6 +426,34 @@ pub struct ObjectStorageConfig {
     pub secret_key: String,
 }
 
+/// Hub 软件源（`[packages.hub]`）：中心作为调用方访问 wist-hub 的开放面 API。
+///
+/// `base_url` 通常填 Hub「接口清单」页显示的只读「调用基地址」（开放面基址）；
+/// 也接受控制台入口，此时按管理面 `/api` 解析（语义见 `infra::hub`）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct PackageHubConfig {
+    pub base_url: String,
+    pub token: String,
+    /// Hub 站点的私有 CA（PEM）：如 Hub 使用自签 web CA（`Wist Hub Web CA`），
+    /// 把 CA 证书放进来（与 `[evidence].ca_file` 同口径）。`None` = 只用系统根。
+    pub ca_file: Option<PathBuf>,
+    /// 仅本地开发 / 自签证书联调：跳过 Hub TLS 证书校验。
+    /// 与 `ca_file` 互斥；生产不要开。
+    pub insecure_skip_tls_verify: bool,
+}
+
+/// token 不进日志：与 [`EvidenceConfig`] 同口径。
+impl std::fmt::Debug for PackageHubConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackageHubConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &"***")
+            .field("ca_file", &self.ca_file)
+            .field("insecure_skip_tls_verify", &self.insecure_skip_tls_verify)
+            .finish()
+    }
+}
+
 /// 一个安装包组件的来源位置：`component` 与 `/api/v1/admin/releases/:component` 的路径段一致。
 ///
 /// 录入页只让操作者填**版本号**：GitHub 源拼 `https://github.com/<repo>/releases/tag/<version>`，
@@ -528,6 +559,16 @@ struct RawArtifactsConfig {
 struct RawPackagesConfig {
     #[serde(default)]
     sources: Vec<RawPackageSource>,
+    #[serde(default)]
+    hub: RawPackageHubConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPackageHubConfig {
+    base_url: Option<String>,
+    token: Option<String>,
+    ca_file: Option<String>,
+    insecure_skip_tls_verify: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -741,6 +782,7 @@ impl CenterConfig {
         let security = raw.security;
         let artifacts = raw.artifacts;
         let package_sources = normalize_package_sources(raw.packages.sources)?;
+        let package_hub = normalize_package_hub(raw.packages.hub, config_dir)?;
         let wparse_release = normalize_wparse_release(raw.wparse_release)?;
         let credentials = normalize_credentials(raw.credentials, config_dir)?;
         // 证据库读口：endpoint + read_token 都配了才启用（否则页面退化为「只看任务状态」）。
@@ -834,6 +876,7 @@ impl CenterConfig {
             ),
             object_storage,
             package_sources,
+            package_hub,
             ca_cert: fs::read_to_string(&ca_cert_path).ok(),
             protocol_version: serve
                 .protocol_version
@@ -1162,6 +1205,16 @@ fn expand_raw_env(raw: &mut RawCenterConfig, env: &EnvDict) -> Result<(), Config
             *value = Some(expand(env, text)?);
         }
     }
+    // Hub 软件源：base_url / token / ca_file 都可写 `${VAR}`（token 通常是 `${SEC_...}`）。
+    for value in [
+        &mut raw.packages.hub.base_url,
+        &mut raw.packages.hub.token,
+        &mut raw.packages.hub.ca_file,
+    ] {
+        if let Some(text) = value.as_ref() {
+            *value = Some(expand(env, text)?);
+        }
+    }
     // 规则发布入口：repo 与 token 都可能写成 `${VAR}`（token 通常是 `${SEC_...}`）。
     for repo in &mut raw.wparse_release.repos {
         repo.repo = expand(env, &repo.repo)?;
@@ -1427,6 +1480,50 @@ fn normalize_package_sources(
         });
     }
     Ok(sources)
+}
+
+/// 归一化 `[packages.hub]`：base_url 与 token 必须成对出现；只写一半直接报错，
+/// 避免「配了地址但没令牌」被静默当成未配置。
+fn normalize_package_hub(
+    raw: RawPackageHubConfig,
+    config_dir: &Path,
+) -> Result<Option<PackageHubConfig>, ConfigError> {
+    let base_url = normalize_optional(raw.base_url);
+    let token = normalize_optional(raw.token);
+    match (base_url, token) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(config_validation(
+            "packages.hub.token is required when packages.hub.base_url is set",
+        )),
+        (None, Some(_)) => Err(config_validation(
+            "packages.hub.base_url is required when packages.hub.token is set",
+        )),
+        (Some(url), Some(token)) => {
+            let url = url.trim_end_matches('/').to_string();
+            if !(url.starts_with("https://") || url.starts_with("http://"))
+                || url.contains(['?', '#'])
+                || url.contains(char::is_whitespace)
+            {
+                return Err(config_validation(format!(
+                    "packages.hub.base_url must be an http(s) base URL without query/fragment: {url}"
+                )));
+            }
+            let ca_file = normalize_optional(raw.ca_file)
+                .map(|path| absolutize_path(config_dir, Path::new(&path)));
+            let insecure_skip_tls_verify = raw.insecure_skip_tls_verify.unwrap_or(false);
+            if insecure_skip_tls_verify && ca_file.is_some() {
+                return Err(config_validation(
+                    "packages.hub.ca_file and packages.hub.insecure_skip_tls_verify are mutually exclusive",
+                ));
+            }
+            Ok(Some(PackageHubConfig {
+                base_url: url,
+                token,
+                ca_file,
+                insecure_skip_tls_verify,
+            }))
+        }
+    }
 }
 
 fn trim_trailing_slash(value: String) -> String {
@@ -1736,6 +1833,86 @@ mod tests {
         ] {
             assert!(
                 normalize_package_sources(vec![source(bad)]).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_hub_requires_base_url_and_token_together() {
+        let none =
+            normalize_package_hub(RawPackageHubConfig::default(), Path::new(".")).expect("empty");
+        assert!(none.is_none());
+
+        let ok = normalize_package_hub(
+            RawPackageHubConfig {
+                base_url: Some("https://hub.example:19445/".into()),
+                token: Some("wcr_demo".into()),
+                ca_file: Some("ca/hub.pem".into()),
+                insecure_skip_tls_verify: None,
+            },
+            Path::new("/cfg"),
+        )
+        .expect("valid")
+        .expect("configured");
+        assert_eq!(ok.base_url, "https://hub.example:19445");
+        assert_eq!(ok.token, "wcr_demo");
+        assert_eq!(ok.ca_file.as_deref(), Some(Path::new("/cfg/ca/hub.pem")));
+
+        assert!(
+            normalize_package_hub(
+                RawPackageHubConfig {
+                    base_url: Some("https://hub.example".into()),
+                    token: None,
+                    ca_file: None,
+                    insecure_skip_tls_verify: None,
+                },
+                Path::new("."),
+            )
+            .is_err()
+        );
+        assert!(
+            normalize_package_hub(
+                RawPackageHubConfig {
+                    base_url: None,
+                    token: Some("wcr_demo".into()),
+                    ca_file: None,
+                    insecure_skip_tls_verify: None,
+                },
+                Path::new("."),
+            )
+            .is_err()
+        );
+        // ca_file 与 insecure_skip_tls_verify 互斥。
+        assert!(
+            normalize_package_hub(
+                RawPackageHubConfig {
+                    base_url: Some("https://hub.example".into()),
+                    token: Some("wcr_demo".into()),
+                    ca_file: Some("ca/hub.pem".into()),
+                    insecure_skip_tls_verify: Some(true),
+                },
+                Path::new("."),
+            )
+            .is_err()
+        );
+        for bad in [
+            "hub.example",
+            "https://hub.example/?x=1",
+            "https://hub.example/#api",
+            "https://hub example",
+        ] {
+            assert!(
+                normalize_package_hub(
+                    RawPackageHubConfig {
+                        base_url: Some(bad.into()),
+                        token: Some("wcr_demo".into()),
+                        ca_file: None,
+                        insecure_skip_tls_verify: None,
+                    },
+                    Path::new("."),
+                )
+                .is_err(),
                 "should reject {bad:?}"
             );
         }
@@ -2577,6 +2754,41 @@ max_bytes = 1048576
             config.admin_token_hash.as_deref(),
             Some(sha256_hex("sec-file-admin-token").as_str())
         );
+        let _ = fs::remove_file(sec);
+    }
+
+    /// `[packages.hub]` 里的 `${SEC_...}` 也必须由密钥文件解析，不能把占位符当字面量。
+    #[test]
+    fn package_hub_expands_sec_placeholders() {
+        let _guard = env_guard();
+        let sec = write_temp_file("hub_source_token: sec-file-hub-token\n", "yml");
+        let path = write_temp_config(
+            r#"
+[server]
+admin_token = "tok"
+
+[security]
+hmac_secret = "hmac"
+
+[packages.hub]
+base_url = "https://hub.example.com:2048"
+token = "${SEC_HUB_SOURCE_TOKEN}"
+ca_file = "${HUB_CA_PATH}"
+"#,
+        );
+        unsafe {
+            env::set_var(SEC_FILE_ENV, &sec);
+            env::set_var("HUB_CA_PATH", "/tmp/hub-ca.pem");
+        }
+        let config = CenterConfig::load_from_path(&path).expect("config loads");
+        unsafe {
+            env::remove_var(SEC_FILE_ENV);
+            env::remove_var("HUB_CA_PATH");
+        }
+        let hub = config.package_hub.expect("hub configured");
+        assert_eq!(hub.token, "sec-file-hub-token");
+        assert_eq!(hub.base_url, "https://hub.example.com:2048");
+        assert_eq!(hub.ca_file.as_deref(), Some(Path::new("/tmp/hub-ca.pem")));
         let _ = fs::remove_file(sec);
     }
 

@@ -5,7 +5,7 @@ name: Compose manifest (repair)
 # 什么时候用：release.yml 里 docker-amd64 / docker-arm64 已经 push-by-digest 成功，
 # 但 docker-manifest 卡住或失败（例如 GitHub Actions 服务降级，step 长时间 pending），
 # 导致 tag 没建出来。此时不必 `Re-run all jobs`（那会把三份二进制重编一遍），
-# 用本 workflow 直接从已有 digest 把 tag 补上，通常 1~2 分钟（跨区推 TCR 的耗时可忽略）。
+# 用本 workflow 直接从已有 digest 把 tag 补上，通常 1~2 分钟。
 #
 # 取 digest 两种方式，二选一：
 #   1) run_id      —— 从那次 Release run 的 digest-amd64 / digest-arm64 artifact 里读
@@ -14,9 +14,7 @@ name: Compose manifest (repair)
 #
 # tag 规则与 release.yml 完全一致：预发布 tag（含 `-`）只推该 tag，不覆盖 :latest。
 #
-# 前置：release.yml 已把**同一个 digest 直推到 ghcr 与 TCR**（新流水线）。本工作流按各仓库
-# 自己的 digest 建 index，不跨仓库搬层；缺一边会在 preflight 直接失败。
-# 旧流水线（只推 ghcr、manifest 阶段跨区复制）产出的 tag 不适用本工作流。
+# 前置：release.yml 已把每个架构的 digest 推到 ghcr。本工作流在 ghcr 内建 index。
 
 on:
   workflow_dispatch:
@@ -64,7 +62,7 @@ jobs:
             *) echo "::error::tag 必须形如 v1.2.3 或 v1.2.3-alpha，收到：${TAG}"; exit 1 ;;
           esac
 
-      # 方式 1：从已有 run 的 artifact 取 digest（新流水线：每个仓库各一份）。
+      # 方式 1：从已有 run 的 artifact 取 digest。
       - name: Download digests from run
         if: ${{ inputs.run_id != '' }}
         uses: actions/download-artifact@v8
@@ -75,8 +73,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # 方式 2：手工填 digest（artifact 已过期时）。两个仓库的 digest 由内容寻址决定、一致，
-      # 所以一份值写两份文件；两边是否真存在交给后面的 preflight 校验。
+      # 方式 2：手工填 digest（artifact 已过期时）；是否真存在交给后面的 preflight 校验。
       - name: Digests from inputs
         if: ${{ inputs.run_id == '' }}
         env:
@@ -89,26 +86,22 @@ jobs:
             exit 1
           fi
           mkdir -p /tmp/digests
-          for registry in ghcr tcr; do
-            printf '%s' "${AMD64}" | sed 's/^sha256://' > "/tmp/digests/${registry}-amd64"
-            printf '%s' "${ARM64}" | sed 's/^sha256://' > "/tmp/digests/${registry}-arm64"
-          done
+          printf '%s' "${AMD64}" | sed 's/^sha256://' > /tmp/digests/ghcr-amd64
+          printf '%s' "${ARM64}" | sed 's/^sha256://' > /tmp/digests/ghcr-arm64
 
       - name: Validate digests
         run: |
           set -euo pipefail
           ls -l /tmp/digests
-          for registry in ghcr tcr; do
-            count=$(find /tmp/digests -name "${registry}-*" -type f | wc -l | tr -d ' ')
-            [ "${count}" -eq 2 ] || { echo "::error::${registry} 期望 2 个架构 digest，实际 ${count}"; exit 1; }
-            # 每个文件必须是 64 位小写 hex（格式错时 imagetools 的报错很难懂，提前挡掉）
-            for f in /tmp/digests/${registry}-*; do
-              value="$(cat "$f")"
-              case "${value}" in
-                *[!0-9a-f]*) echo "::error::digest 必须是 64 位小写 hex，收到：${value}"; exit 1 ;;
-              esac
-              [ "${#value}" -eq 64 ] || { echo "::error::digest 长度应为 64，实际 ${#value}：${value}"; exit 1; }
-            done
+          count=$(find /tmp/digests -name 'ghcr-*' -type f | wc -l | tr -d ' ')
+          [ "${count}" -eq 2 ] || { echo "::error::ghcr 期望 2 个架构 digest，实际 ${count}"; exit 1; }
+          # 每个文件必须是 64 位小写 hex（格式错时 imagetools 的报错很难懂，提前挡掉）
+          for f in /tmp/digests/ghcr-*; do
+            value="$(cat "$f")"
+            case "${value}" in
+              *[!0-9a-f]*) echo "::error::digest 必须是 64 位小写 hex，收到：${value}"; exit 1 ;;
+            esac
+            [ "${#value}" -eq 64 ] || { echo "::error::digest 长度应为 64，实际 ${#value}：${value}"; exit 1; }
           done
 
       - uses: docker/setup-buildx-action@v4
@@ -120,52 +113,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to TCR
-        uses: docker/login-action@v4
-        with:
-          registry: dy-sec.tencentcloudcr.com
-          username: ${{ secrets.TCR_USERNAME }}
-          password: ${{ secrets.TCR_PASSWORD }}
-
       - name: Compute image tags
         id: meta
         env:
           TAG: ${{ inputs.tag }}
           GHCR: ghcr.io/${{ github.repository }}
-          TCR: dy-sec.tencentcloudcr.com/cloud/wist-center
         run: |
           set -euo pipefail
           ghcr_tags="${GHCR}:${TAG}"
-          tcr_tags="${TCR}:${TAG}"
           case "${TAG}" in
             *-*) ;; # 预发布：不碰 :latest
             *)
               ghcr_tags="$(printf '%s\n%s' "$ghcr_tags" "${GHCR}:latest")"
-              tcr_tags="$(printf '%s\n%s' "$tcr_tags" "${TCR}:latest")"
               ;;
           esac
-          {
-            printf 'ghcr_tags<<__EOF__\n%s\n__EOF__\n' "$ghcr_tags"
-            printf 'tcr_tags<<__EOF__\n%s\n__EOF__\n' "$tcr_tags"
-          } >> "$GITHUB_OUTPUT"
+          printf 'ghcr_tags<<__EOF__\n%s\n__EOF__\n' "$ghcr_tags" >> "$GITHUB_OUTPUT"
 
-      # 前置检查：每个仓库的 per-arch digest 必须真在那里（新流水线按 digest 直推双仓）。
-      # 缺一边就快速失败：不再像旧实现那样从 ghcr 跨区搬到 TCR（那一步会卡死）。
+      # 前置检查：ghcr 的 per-arch digest 必须真在那里。
       - name: Verify per-arch digests
         env:
           GHCR: ghcr.io/${{ github.repository }}
-          TCR: dy-sec.tencentcloudcr.com/cloud/wist-center
         run: |
           set -euo pipefail
           for f in /tmp/digests/ghcr-*; do
             digest="sha256:$(cat "$f")"
             docker buildx imagetools inspect "${GHCR}@${digest}" > /dev/null
             echo "ok ghcr ${digest}"
-          done
-          for f in /tmp/digests/tcr-*; do
-            digest="sha256:$(cat "$f")"
-            docker buildx imagetools inspect "${TCR}@${digest}" > /dev/null
-            echo "ok tcr ${digest}"
           done
 
       - name: Create ghcr multi-arch manifest
@@ -202,35 +175,4 @@ jobs:
             [ -n "$tag" ] && docker buildx imagetools inspect "$tag"
           done <<< "${TAGS}"
 
-      - name: Create TCR multi-arch manifest
-        timeout-minutes: 5
-        env:
-          TAGS: ${{ steps.meta.outputs.tcr_tags }}
-          IMAGE: dy-sec.tencentcloudcr.com/cloud/wist-center
-        run: |
-          set -euo pipefail
-          digests=()
-          for f in /tmp/digests/tcr-*; do
-            digests+=("${IMAGE}@sha256:$(cat "$f")")
-          done
-          args=()
-          while IFS= read -r tag; do
-            [ -n "$tag" ] && args+=(-t "$tag")
-          done <<< "${TAGS}"
 
-          ok=0
-          for i in 1 2 3; do
-            if docker buildx imagetools create "${args[@]}" "${digests[@]}"; then
-              ok=1
-              break
-            fi
-            if [ "${i}" -lt 3 ]; then
-              echo "::warning::TCR imagetools create 第 ${i} 次失败，5s 后重试"
-              sleep 5
-            fi
-          done
-          [ "${ok}" -eq 1 ] || { echo "::error::TCR imagetools create 连续 3 次失败"; exit 1; }
-
-          while IFS= read -r tag; do
-            [ -n "$tag" ] && docker buildx imagetools inspect "$tag"
-          done <<< "${TAGS}"

@@ -89,9 +89,10 @@ use admin_ops::{
     admin_list_release_jobs, admin_list_releases, admin_list_upgrade_plans,
     admin_package_source_latest, admin_publish_release, admin_publish_release_batch,
     admin_release_gateway_wp_ins_id, admin_resolve_cos, admin_resolve_github_release,
-    admin_retry_upgrade_plan, admin_rotate_gateway_link_token, admin_set_gateway_archived,
-    admin_set_gateway_quarantined, admin_set_release_status, admin_set_upgrade_plan_archived,
-    admin_show_gateway_status, admin_view_gateway_list, admin_view_upgrade_plan,
+    admin_resolve_hub, admin_retry_upgrade_plan, admin_rotate_gateway_link_token,
+    admin_set_gateway_archived, admin_set_gateway_quarantined, admin_set_release_status,
+    admin_set_upgrade_plan_archived, admin_show_gateway_status, admin_view_gateway_list,
+    admin_view_upgrade_plan,
 };
 use gateway_ops::{
     download_release_artifact, get_gateway_initial_config, get_gateway_upgrade_plan,
@@ -269,7 +270,12 @@ fn state_of(
     start_release_worker: bool,
 ) -> ApiState {
     let artifact_store = crate::infra::build_artifact_store(&config);
-    let jobs = crate::infra::release_job_queue(store.clone(), artifact_store.clone());
+    let package_hub = config.package_hub.clone().map(Arc::new);
+    let jobs = crate::infra::release_job_queue_with_hub(
+        store.clone(),
+        artifact_store.clone(),
+        package_hub,
+    );
     // 管理面起 worker；网关面虽然共享同一个 store，但不接发布请求，没必要再起一个空转的 worker。
     // 测试想检查「排队中」的形状就直接 `store.create_job`，不要走 HTTP 发布端点 ——
     // `JobQueue::enqueue` 里的懒启动会把 worker 拉起来把任务跑掉。
@@ -685,6 +691,8 @@ pub fn router_for(state: ApiState) -> Router {
         )
         // 管理面：解析腾讯 COS 路径（列对象 + 每制品地址 / sha256 / 平台，供录入页一键填充）
         .route("/api/v1/admin/cos/resolve", post(admin_resolve_cos))
+        // 管理面：解析 wist-hub 组件/版本（下载地址 / sha256 / 平台，供录入页一键填充）
+        .route("/api/v1/admin/hub/resolve", post(admin_resolve_hub))
         // 管理面：改托管状态（published / expired）
         .route(
             "/api/v1/admin/releases/{component}/{version}/status",

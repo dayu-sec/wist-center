@@ -1499,13 +1499,30 @@ pub struct PackageSourceLatestQuery {
     /// 已知版本（缺省取该组件最近一次录入的版本）。COS 侧从这里往后探测。
     #[serde(default)]
     pub base_version: Option<String>,
-    /// 只查某个来源（`github` / `cos`）；缺省先 GitHub、再 COS。
+    /// 只查某个来源（`hub` / `github` / `cos`）；缺省按 Hub → GitHub → COS 顺序探测。
     #[serde(default)]
     pub source: Option<String>,
+    /// wist-hub 目标云/地域（`txc-cn` / `txc-hk` / `ali-cn` / `ali-hk` / `aws-cn` / `aws-hk`）；
+    /// 省略 = 返回全部 target。仅对 Hub 生效。
+    #[serde(default)]
+    pub target: Option<String>,
     /// 是否套镜像通道（录入页的勾选框）：`true` 强制走通道（没配 → 400）、`false` 直连；
     /// 缺省 = 按 `[[packages.sources]].github_proxy` 配置（不传时行为不变）。
     #[serde(default)]
     pub use_proxy: Option<bool>,
+}
+
+/// 显式查 wist-hub 但该组件 / 版本 / target 没有可用包时的空结果（200，`version` 为空）。
+fn empty_hub_latest(component: &str, base_version: Option<String>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "component": component,
+        "source": "hub",
+        "base_version": base_version,
+        "version": "",
+        "imported": false,
+        "up_to_date": false,
+        "assets": [],
+    }))
 }
 
 /// 本次请求实际用的 GitHub 镜像通道：勾选框显式取消 → 直连；否则按来源配置（`None` = 直连）。
@@ -1518,7 +1535,8 @@ fn effective_artifact_proxy(configured: Option<&str>, use_proxy: Option<bool>) -
     }
 }
 
-/// 自动探测某组件的最新版本：GitHub 列 releases；只有 COS 时从已知版本往后探测。
+/// 自动探测某组件的最新版本：wist-hub 优先（配了的话），其次 GitHub 列 releases，
+/// 最后 COS 从已知版本往后探测。
 ///
 /// 录入页不再要求每次都填版本号：第一次可以用 GitHub 的最新 release（或手工指定），
 /// 之后用「已录入的最新版本」作为基准自动往前找。返回解析好的 assets，页面直接填表。
@@ -1532,37 +1550,63 @@ pub async fn admin_package_source_latest(
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
         return response;
     }
-    let Some(source) = state
-        .config
-        .package_sources
-        .iter()
-        .find(|source| source.component == query.component)
-    else {
-        return super::error::ApiError::not_found(
-            super::codes::PACKAGE_SOURCE_NOT_FOUND,
-            "no package source configured for this component",
-        )
-        .into_response();
-    };
-
-    // `source` 只接受 github / cos；非法值 / 该来源未配置 → 400（而不是 502 让人以为网络问题）。
+    // `source` 只接受 hub / github / cos；显式指定但该来源未配置 → 400（而不是 502 让人以为网络问题）。
+    // 缺省只尝试已配置的来源：Hub → GitHub → COS；Hub 失败回退，不阻断录入。
     let prefer = query
         .source
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let (want_github, want_cos) = match prefer {
-        None => (true, true),
-        Some("github") => (true, false),
-        Some("cos") => (false, true),
-        Some(other) => {
-            return super::error::ApiError::bad_request(
-                super::codes::PACKAGE_SOURCE_NOT_CONFIGURED,
-                format!("source must be `github` or `cos`: {other}"),
+    let hub = state.config.package_hub.as_ref();
+    let empty_source = crate::config::PackageSourceConfig {
+        component: query.component.clone(),
+        github_repo: None,
+        github_proxy: None,
+        cos_bucket: None,
+        cos_prefix: None,
+        cos_region: None,
+    };
+    // 组件没在 `[[packages.sources]]` 里但在 Hub 里：仍然允许直接走 Hub。
+    let source = match state
+        .config
+        .package_sources
+        .iter()
+        .find(|source| source.component == query.component)
+    {
+        Some(source) => source,
+        None if prefer == Some("hub") || (prefer.is_none() && hub.is_some()) => &empty_source,
+        None => {
+            return super::error::ApiError::not_found(
+                super::codes::PACKAGE_SOURCE_NOT_FOUND,
+                "no package source configured for this component",
             )
             .into_response();
         }
     };
+    let (want_hub, want_github, want_cos) = match prefer {
+        None => (
+            hub.is_some(),
+            source.github_repo.is_some(),
+            source.cos_bucket.is_some() && source.cos_prefix.is_some(),
+        ),
+        Some("hub") => (true, false, false),
+        Some("github") => (false, true, false),
+        Some("cos") => (false, false, true),
+        Some(other) => {
+            return super::error::ApiError::bad_request(
+                super::codes::PACKAGE_SOURCE_NOT_CONFIGURED,
+                format!("source must be `hub`, `github` or `cos`: {other}"),
+            )
+            .into_response();
+        }
+    };
+    if want_hub && hub.is_none() {
+        return super::error::ApiError::bad_request(
+            super::codes::PACKAGE_SOURCE_NOT_CONFIGURED,
+            "hub source is not configured (missing [packages.hub] base_url / token)",
+        )
+        .into_response();
+    }
     if want_github && source.github_repo.is_none() {
         return super::error::ApiError::bad_request(
             super::codes::PACKAGE_SOURCE_NOT_CONFIGURED,
@@ -1577,6 +1621,13 @@ pub async fn admin_package_source_latest(
         )
         .into_response();
     }
+    if !want_hub && !want_github && !want_cos {
+        return super::error::ApiError::bad_request(
+            super::codes::PACKAGE_SOURCE_NOT_CONFIGURED,
+            "no package source is configured for this component",
+        )
+        .into_response();
+    }
     // 镜像通道：勾了就必须有通道（没配 → 400，而不是默默直连），取消则直连，不传按配置。
     // 只在这次真的要查 GitHub 时校验 —— 明确查 COS 时勾选框与它无关。
     if want_github && query.use_proxy == Some(true) && source.github_proxy.is_none() {
@@ -1587,6 +1638,11 @@ pub async fn admin_package_source_latest(
         .into_response();
     }
     let artifact_proxy = effective_artifact_proxy(source.github_proxy.as_deref(), query.use_proxy);
+    let hub_target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
 
     let releases = match state.store.list_releases(&query.component).await {
         Ok(releases) => releases,
@@ -1620,10 +1676,71 @@ pub async fn admin_package_source_latest(
     let token = std::env::var("WIST_CENTER_GITHUB_TOKEN")
         .ok()
         .or_else(|| std::env::var("GITHUB_TOKEN").ok());
-    // 记下 GitHub 侧的失败原因：到最后兜底 502 时带上，别只回一句泛泛的 “failed to check”。
+    // 记下各来源的失败原因：最后兜底 502 时带上，别只回一句泛泛的 “failed to check”。
+    let mut hub_error: Option<String> = None;
     let mut github_error: Option<String> = None;
 
-    // GitHub 优先：一次 API 请求就能拿到最新 tag，比 COS 逐个探测准。
+    // Hub 优先：一次请求同时拿到最新版本与制品（sha256 / 平台）。Hub 返回同版本 → 直接 up_to_date；
+    // Hub 故障 / 无可用包 → 记下原因并回退 GitHub / COS。
+    if want_hub && let Some(hub) = hub {
+        match crate::infra::fetch_latest_from_hub(hub, &query.component, hub_target).await {
+            Ok(resolved) => {
+                let version = resolved.version.clone();
+                let up_to_date = base.as_deref().is_some_and(|base| {
+                    base.trim().trim_start_matches('v') == version.trim().trim_start_matches('v')
+                });
+                if up_to_date {
+                    // 「已是最新」也把 Hub 返回的下载地址带回去，供养录入页展示/核对。
+                    return Json(serde_json::json!({
+                        "component": query.component,
+                        "source": "hub",
+                        "base_version": base,
+                        "version": version,
+                        "imported": is_imported(&version),
+                        "up_to_date": true,
+                        "assets": resolved.assets,
+                    }))
+                    .into_response();
+                }
+                if !resolved.assets.is_empty() {
+                    return Json(serde_json::json!({
+                        "component": query.component,
+                        "source": "hub",
+                        "base_version": base,
+                        "version": version,
+                        "imported": is_imported(&version),
+                        "up_to_date": false,
+                        "assets": resolved.assets,
+                    }))
+                    .into_response();
+                }
+                if prefer == Some("hub") || (!want_github && !want_cos) {
+                    return empty_hub_latest(&query.component, base).into_response();
+                }
+                hub_error = Some(format!(
+                    "hub has no usable packages for {} {version}",
+                    query.component
+                ));
+                log::warn!(
+                    "auto-detect latest: {}",
+                    hub_error.as_deref().unwrap_or("hub empty")
+                );
+            }
+            Err(err) => {
+                // 显式选了 Hub，或只有 Hub 一个来源（例如某个未配置的 target / 未同步组件）：
+                // 没有数据就当空结果，不报错。
+                if (prefer == Some("hub") || (!want_github && !want_cos))
+                    && crate::infra::hub_error_is_missing(&err)
+                {
+                    return empty_hub_latest(&query.component, base).into_response();
+                }
+                hub_error = Some(format!("hub {}: {err}", query.component));
+                log::warn!("auto-detect latest: hub {} failed: {err}", query.component);
+            }
+        }
+    }
+
+    // GitHub 次优先：列 releases 拿到最新 tag，再解析资产。
     if want_github && let Some(repo) = source.github_repo.as_deref() {
         match crate::infra::list_github_releases(repo, token.as_deref(), 20).await {
             Ok(items) => {
@@ -1761,9 +1878,20 @@ pub async fn admin_package_source_latest(
         .into_response();
     }
 
-    let message = match github_error {
-        Some(err) => format!("failed to check the latest package version: {err}"),
-        None => "failed to check the latest package version".to_string(),
+    let mut errors = Vec::new();
+    if let Some(err) = hub_error {
+        errors.push(err);
+    }
+    if let Some(err) = github_error {
+        errors.push(err);
+    }
+    let message = if errors.is_empty() {
+        "failed to check the latest package version".to_string()
+    } else {
+        format!(
+            "failed to check the latest package version: {}",
+            errors.join("; ")
+        )
     };
     super::error::ApiError::handled(
         StatusCode::BAD_GATEWAY,
@@ -1800,7 +1928,13 @@ pub async fn admin_list_package_sources(
             })
         })
         .collect();
-    Json(serde_json::json!({ "sources": sources })).into_response()
+    let hub = state.config.package_hub.as_ref().map(|hub| {
+        serde_json::json!({
+            "base_url": hub.base_url,
+            "targets": crate::infra::HUB_TARGETS,
+        })
+    });
+    Json(serde_json::json!({ "sources": sources, "hub": hub })).into_response()
 }
 
 /// 解析 GitHub Release：POST /api/v1/admin/github-release/resolve。
@@ -1854,6 +1988,70 @@ pub async fn admin_resolve_github_release(
             StatusCode::BAD_GATEWAY,
             super::codes::RELEASE_RESOLVE_FAILED,
             "failed to resolve release",
+            err,
+        ),
+    }
+}
+
+/// wist-hub 安装包解析请求体。
+#[derive(serde::Deserialize)]
+pub struct ResolveHubRequest {
+    pub component: String,
+    /// 指定版本；缺省查 Hub 上的最新版本。
+    #[serde(default)]
+    pub version: Option<String>,
+    /// 目标云/地域（`txc-cn` / `txc-hk` / …）；缺省返回全部 target。
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// 解析 wist-hub 上的组件/版本：POST /api/v1/admin/hub/resolve。
+/// 返回与 GitHub / COS 解析同形的 `{version, assets}`（下载地址、sha256、平台）。
+pub async fn admin_resolve_hub(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    client: PeerConnectInfo,
+    ApiJson(request): ApiJson<ResolveHubRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let component = request.component.trim();
+    if component.is_empty() || component.contains('/') {
+        return super::error::ApiError::bad_request(
+            super::codes::INVALID_COMPONENT,
+            "component must be a single non-empty path segment",
+        )
+        .into_response();
+    }
+    let Some(hub) = state.config.package_hub.as_ref() else {
+        return super::error::ApiError::bad_request(
+            super::codes::PACKAGE_SOURCE_NOT_CONFIGURED,
+            "hub source is not configured (missing [packages.hub] base_url / token)",
+        )
+        .into_response();
+    };
+    let version = request
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let target = request
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let result = match version {
+        Some(version) => crate::infra::resolve_hub_version(hub, component, version, target).await,
+        None => crate::infra::fetch_latest_from_hub(hub, component, target).await,
+    };
+    match result {
+        Ok(resolved) => Json(resolved).into_response(),
+        Err(err) => super::error::internal_response(
+            StatusCode::BAD_GATEWAY,
+            super::codes::HUB_RESOLVE_FAILED,
+            "failed to resolve hub component",
             err,
         ),
     }
@@ -3356,7 +3554,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::{
-        config::{CenterConfig, GatewayCredentialSeed, PackageSourceConfig},
+        config::{CenterConfig, GatewayCredentialSeed, PackageHubConfig, PackageSourceConfig},
         infra::FileStore,
     };
 
@@ -3438,6 +3636,7 @@ mod tests {
                 artifact_dir: std::env::temp_dir().join("wic-artifacts"),
                 object_storage: None,
                 package_sources: Vec::new(),
+                package_hub: None,
                 ca_cert: None,
                 protocol_version: "1.0".to_string(),
                 hmac_secret: "test-hmac-secret".to_string(),
@@ -6652,6 +6851,7 @@ mod tests {
                 artifact_dir: std::env::temp_dir().join("wic-artifacts"),
                 object_storage: None,
                 package_sources: Vec::new(),
+                package_hub: None,
                 ca_cert: None,
                 protocol_version: "1.0".to_string(),
                 hmac_secret: "test-hmac-secret".to_string(),
@@ -6878,6 +7078,7 @@ mod tests {
                 artifact_dir: std::env::temp_dir().join("wic-artifacts"),
                 object_storage: None,
                 package_sources: Vec::new(),
+                package_hub: None,
                 ca_cert: None,
                 protocol_version: "1.0".to_string(),
                 hmac_secret: "test-hmac-secret".to_string(),
@@ -7209,6 +7410,7 @@ mod tests {
                 artifact_dir: std::env::temp_dir().join("wic-artifacts"),
                 object_storage: None,
                 package_sources: Vec::new(),
+                package_hub: None,
                 ca_cert: Some(
                     "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----".to_string(),
                 ),
@@ -8296,6 +8498,294 @@ mod tests {
         let (status, _) =
             get_json(&app, "/api/v1/admin/package-sources/latest?component=ghost").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 没有 [packages.hub] 时显式查 hub → 400。
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/admin/package-sources/latest?component=wist-agentd&source=hub",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["code"],
+            super::super::codes::PACKAGE_SOURCE_NOT_CONFIGURED
+        );
+    }
+
+    #[tokio::test]
+    async fn package_source_latest_prefers_hub_and_maps_packages() {
+        use axum::{Router, routing::get};
+
+        let app = Router::new().route(
+            "/open/v1/components/wist-agentd/downloads",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "component": "wist-agentd",
+                    "version": "v0.5.0-alpha",
+                    "packages": [{
+                        "file": "wist-agentd-v0.5.0-alpha-aarch64-apple-darwin.tar.gz",
+                        "sha256": "a".repeat(64),
+                        "state": "ok",
+                        "download_path": "/open/v1/download/wist-agentd/v0.5.0-alpha/wist-agentd-v0.5.0-alpha-aarch64-apple-darwin.tar.gz?storage=txc-cn",
+                        "url": "https://cos.example/presigned"
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut state = package_source_state();
+        let source = &mut state.config.package_sources[0];
+        source.github_repo = None;
+        source.github_proxy = None;
+        source.cos_bucket = None;
+        source.cos_prefix = None;
+        state.config.package_hub = Some(PackageHubConfig {
+            base_url: format!("http://{addr}"),
+            token: "wcr_test".into(),
+            ca_file: None,
+            insecure_skip_tls_verify: false,
+        });
+        let app = super::super::router_for(state);
+
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/admin/package-sources/latest?component=wist-agentd&base_version=v0.4.0-alpha",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"], "hub");
+        assert_eq!(body["version"], "v0.5.0-alpha");
+        assert_eq!(body["base_version"], "v0.4.0-alpha");
+        assert_eq!(body["up_to_date"], false);
+        let assets = body["assets"].as_array().expect("assets");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(
+            assets[0]["name"],
+            "wist-agentd-v0.5.0-alpha-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(assets[0]["platform"], "aarch64-apple-darwin");
+        assert_eq!(assets[0]["sha256"], "a".repeat(64));
+        assert_eq!(assets[0]["artifact_url"], "https://cos.example/presigned");
+
+        // Hub 最新版本与基准相同 → up_to_date，但仍带上下载地址供页面填充。
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/admin/package-sources/latest?component=wist-agentd&base_version=v0.5.0-alpha",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"], "hub");
+        assert_eq!(body["up_to_date"], true);
+        let assets = body["assets"].as_array().expect("assets");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["artifact_url"], "https://cos.example/presigned");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lists_hub_source_without_exposing_token() {
+        let mut state = package_source_state();
+        state.config.package_hub = Some(PackageHubConfig {
+            base_url: "https://hub.example:19445".into(),
+            token: "super-secret-hub-token".into(),
+            ca_file: None,
+            insecure_skip_tls_verify: false,
+        });
+        let app = super::super::router_for(state);
+        let (status, body) = get_json(&app, "/api/v1/admin/package-sources").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["hub"]["base_url"], "https://hub.example:19445");
+        assert_eq!(
+            body["hub"]["targets"],
+            serde_json::json!(["txc-cn", "txc-hk", "ali-cn", "ali-hk", "aws-cn", "aws-hk"])
+        );
+        assert!(
+            !body.to_string().contains("super-secret-hub-token"),
+            "hub token must never be returned: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn package_source_latest_queries_hub_without_source_config_and_forwards_target() {
+        use axum::response::IntoResponse;
+        use axum::{Router, extract::Query, routing::get};
+
+        let app = Router::new().route(
+            "/open/v1/components/wist-approve/downloads",
+            get(
+                |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                    if params
+                        .get("target")
+                        .map(String::as_str)
+                        .is_some_and(|target| target != "txc-cn")
+                    {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({
+                                "error": {"code": "target_not_configured", "message": "no such target"}
+                            })),
+                        )
+                            .into_response();
+                    }
+                    axum::Json(serde_json::json!({
+                        "component": "wist-approve",
+                        "version": "v0.5.0-alpha",
+                        "packages": [{
+                            "file": "wist-approve-v0.5.0-alpha-aarch64-apple-darwin.tar.gz",
+                            "sha256": "b".repeat(64),
+                            "state": "skipped",
+                            "url": "https://cos.example/wist-approve?v=1"
+                        }]
+                    }))
+                    .into_response()
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut state = package_source_state();
+        // 该组件不在 [[packages.sources]] 中，只要配了 hub 也应可直接探测。
+        state.config.package_sources.clear();
+        state.config.package_hub = Some(PackageHubConfig {
+            base_url: format!("http://{addr}"),
+            token: "wcr_test".into(),
+            ca_file: None,
+            insecure_skip_tls_verify: false,
+        });
+        let app = super::super::router_for(state);
+
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/admin/package-sources/latest?component=wist-approve&source=hub&target=txc-cn",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"], "hub");
+        assert_eq!(body["version"], "v0.5.0-alpha");
+        let assets = body["assets"].as_array().expect("assets");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(
+            assets[0]["artifact_url"],
+            "https://cos.example/wist-approve?v=1"
+        );
+
+        // 未配置的 target：显式 source=hub 或只有 hub 时均返回 200 空结果。
+        for uri in [
+            "/api/v1/admin/package-sources/latest?component=wist-approve&source=hub&target=txc-hk",
+            "/api/v1/admin/package-sources/latest?component=wist-approve&target=txc-hk",
+        ] {
+            let (status, body) = get_json(&app, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body["source"], "hub");
+            assert_eq!(body["version"], "");
+            assert_eq!(body["up_to_date"], false);
+            assert!(body["assets"].as_array().expect("assets").is_empty());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_resolve_hub_queries_version_and_target() {
+        use axum::response::IntoResponse;
+        use axum::{Router, extract::Query, routing::get};
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+            std::collections::HashMap<String, String>,
+        >::new()));
+        let seen_handler = seen.clone();
+        let app = Router::new().route(
+            "/open/v1/components/wist-agentd/downloads",
+            get(
+                move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                    let seen = seen_handler.clone();
+                    async move {
+                        let version = params
+                            .get("version")
+                            .cloned()
+                            .unwrap_or_else(|| "latest".to_string());
+                        seen.lock().unwrap().push(params);
+                        axum::Json(serde_json::json!({
+                            "component": "wist-agentd",
+                            "version": version,
+                            "packages": [{
+                                "file": "wist-agentd-v0.9.0-x86_64-pc-windows-msvc.zip",
+                                "sha256": "c".repeat(64),
+                                "state": "ok",
+                                "url": "https://cos.example/wist-agentd.zip?sig=1"
+                            }]
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut state = package_source_state();
+        state.config.package_hub = Some(PackageHubConfig {
+            base_url: format!("http://{addr}"),
+            token: "wcr_test".into(),
+            ca_file: None,
+            insecure_skip_tls_verify: false,
+        });
+        let app = super::super::router_for(state);
+
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/admin/hub/resolve",
+            serde_json::json!({
+                "component": "wist-agentd",
+                "version": "v0.9.0",
+                "target": "ali-hk"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], "v0.9.0");
+        let assets = body["assets"].as_array().expect("assets");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["platform"], "x86_64-pc-windows-msvc");
+        assert_eq!(
+            assets[0]["artifact_url"],
+            "https://cos.example/wist-agentd.zip?sig=1"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].get("version").map(String::as_str), Some("v0.9.0"));
+        assert_eq!(seen[0].get("target").map(String::as_str), Some("ali-hk"));
+
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/admin/hub/resolve",
+            serde_json::json!({ "component": "a/b" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            super::super::codes::INVALID_COMPONENT
+        );
+        server.abort();
     }
 
     /// 发布列表的「当前版本」必须带上**网关上报的** gwlinkd 版本。

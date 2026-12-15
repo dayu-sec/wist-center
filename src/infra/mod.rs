@@ -10,6 +10,8 @@ pub mod gateway_ca;
 pub use gateway_ca::*;
 pub mod github;
 pub use github::*;
+pub mod hub;
+pub use hub::*;
 pub mod jobs;
 pub use jobs::*;
 pub mod package;

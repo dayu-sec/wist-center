@@ -177,19 +177,35 @@ absent, the admin plane keeps the development behaviour of accepting unauthentic
 ### Package sources (auto-detect the latest)
 
 The install-package entry does **not** ask for a version after the first import. It takes the most
-recently recorded version as the base and asks for the newest one: GitHub releases are listed
-(newest first); a COS-only deployment probes the next patch versions under the configured prefix
-(`v0.1.46-alpha` → `v0.1.47-alpha`, …, stopping after three consecutive misses). When a newer
-version is found the page fills the artifact URLs and digests automatically and leaves the submit
-button. The first import (nothing recorded) uses the GitHub release list; a COS-only component
-without a recorded version keeps the manual version field. `GET /api/v1/admin/package-sources/latest`
-backs this; `GET /api/v1/admin/package-sources` returns the configured locations (never credentials).
-No background polling or bucket listing is involved — the COS bucket stays public-read. Set
-`WIST_CENTER_GITHUB_TOKEN` (fallback `GITHUB_TOKEN`): anonymous GitHub requests are limited to
-60/hour, and the auto-detection makes two calls per page load.
+recently recorded version as the base and asks for the newest one. Sources are probed in this order:
+
+1. **Hub** (`[packages.hub]`, if configured) — `GET {base}/open/v1/components/{component}/downloads`
+   returns the latest version and package list (sha256 / file / download URL) in one call;
+2. **GitHub** — releases are listed (newest first);
+3. **COS** — a COS-only deployment probes the next patch versions under the configured prefix
+   (`v0.1.46-alpha` → `v0.1.47-alpha`, …, stopping after three consecutive misses).
+
+A Hub failure (network, 401/403, component not synced, or no usable packages) is logged and falls
+back to GitHub / COS; an explicit `?source=hub` does not fall back and returns `502` with the Hub
+error. When a newer version is found the page fills the artifact URLs and digests automatically and
+leaves the submit button. The first import (nothing recorded) uses the same source order; a COS-only
+component without a recorded version keeps the manual version field.
+`GET /api/v1/admin/package-sources/latest?component=&base_version=&source=hub|github|cos&target=txc-cn`
+backs this; `POST /api/v1/admin/hub/resolve` (`{component, version?, target?}`) resolves a specific
+Hub version for the one-click form; `GET /api/v1/admin/package-sources` returns the configured
+locations plus `hub.base_url` / `hub.targets` (never credentials). `target` is one of
+`txc-cn | txc-hk | ali-cn | ali-hk | aws-cn | aws-hk` (Hub cloud × region). No background polling or bucket listing is involved — the COS bucket stays
+public-read. Set `WIST_CENTER_GITHUB_TOKEN` (fallback `GITHUB_TOKEN`): anonymous GitHub requests
+are limited to 60/hour, and the auto-detection makes two calls per page load.
 
 ```toml
 [packages]
+
+# Optional Hub source. base_url is the Hub console's read-only "call base URL"
+# (Hub's [open].public_base_url); an admin base ending in /api is also accepted.
+[packages.hub]
+base_url = "https://hub.example:19445"
+token = "${SEC_HUB_SOURCE_TOKEN}"  # wcr_… with download role + resources.components
 
 [[packages.sources]]
 component = "wist-agentd"                # same segment as /api/v1/admin/releases/:component
@@ -200,7 +216,12 @@ cos_region = "ap-hongkong"              # optional; when set the virtual-host UR
 ```
 
 `GET /api/v1/admin/package-sources` returns these locations (never credentials). GitHub and COS can
-be configured together; if neither is configured the page falls back to pasting a full URL.
+be configured together; if neither is configured (and Hub has no data) the page falls back to
+pasting a full URL. Hub assets use the download URL returned by the Hub API (`packages[].url`, a
+short-lived presigned object-storage URL); if a package has no `url`, the stable `download_path`
+URL (`/open/v1/download/...?storage=…`) is used instead and the release download worker attaches
+the Hub bearer token only for URLs under the configured Hub base (never to third-party presigned
+URLs).
 
 ### Rule / config publish entries (`wparse-rules` / `wparse-infra`)
 
@@ -334,6 +355,7 @@ All require the admin Bearer token:
 | `GET` | `/api/v1/admin/commands/:command_id/targets/:target_command_id` |
 | `GET` | `/api/v1/admin/package-sources` |
 | `GET` | `/api/v1/admin/package-sources/latest` (`?component=…&base_version=…&source=…`) |
+| `POST` | `/api/v1/admin/hub/resolve`（`{component, version?, target?}`，按 wist-hub 查指定/最新版本） |
 | `POST` / `GET` | `/api/v1/admin/releases/:component`（POST 只入队；`Prefer: respond-async` → 202 job） |
 | `POST` | `/api/v1/admin/releases/:component/batch`（同上，异步任务） |
 | `POST` | `/api/v1/admin/releases/:component/:version/status` |

@@ -15,10 +15,12 @@ use wist_error::StoreReason;
 use super::jobs::{JobContext, JobFailure, JobHandler, JobQueue, JobRecord};
 use super::store::{Store, StoreError};
 use super::{
-    ArtifactStore, ReleasePackage, ReleasePackageRecord, ReleaseRecord, group_release_packages,
+    ArtifactStore, FETCH_TIMEOUT, MAX_PACKAGE_BYTES, PackageError, ReleasePackage,
+    ReleasePackageRecord, ReleaseRecord, group_release_packages, parse_digest,
     read_package_identity, read_package_name, read_package_source, read_verified_package,
-    validate_platforms,
+    sha256_hex_bytes, validate_platforms,
 };
+use crate::config::PackageHubConfig;
 
 /// 队列名 / handler kind（一个队列一条串行 worker）。
 pub const RELEASE_JOB_QUEUE: &str = "release-download";
@@ -111,14 +113,24 @@ pub fn release_job(payload: ReleaseJobPayload) -> Result<JobRecord, StoreError> 
     Ok(JobRecord::queued(RELEASE_JOB_QUEUE, RELEASE_JOB_KIND, value, 0).with_subject(subject))
 }
 
-/// 构造 release 下载队列（注册 `release-download` handler）。
+/// 构造 release 下载队列（注册 `release-download` handler；不接 Hub 软件源）。
 pub fn release_job_queue(
     store: Arc<dyn Store>,
     artifacts: Arc<dyn ArtifactStore>,
 ) -> Arc<JobQueue> {
+    release_job_queue_with_hub(store, artifacts, None)
+}
+
+/// 与 [`release_job_queue`] 同，但下载 worker 会对 Hub 稳定下载链接带 Bearer 令牌。
+pub fn release_job_queue_with_hub(
+    store: Arc<dyn Store>,
+    artifacts: Arc<dyn ArtifactStore>,
+    hub: Option<Arc<PackageHubConfig>>,
+) -> Arc<JobQueue> {
     let handler: Arc<dyn JobHandler> = Arc::new(ReleaseDownloadHandler {
         store: store.clone(),
         artifacts,
+        hub,
     });
     let mut handlers: HashMap<String, Arc<dyn JobHandler>> = HashMap::new();
     handlers.insert(RELEASE_JOB_KIND.to_string(), handler);
@@ -144,6 +156,7 @@ fn parse_retention_days(raw: Option<&str>) -> i64 {
 struct ReleaseDownloadHandler {
     store: Arc<dyn Store>,
     artifacts: Arc<dyn ArtifactStore>,
+    hub: Option<Arc<PackageHubConfig>>,
 }
 
 #[async_trait::async_trait]
@@ -165,9 +178,15 @@ impl JobHandler for ReleaseDownloadHandler {
                     format!("invalid release job payload: {err}"),
                 )
             })?;
-        let package = execute_release(self.store.as_ref(), self.artifacts.as_ref(), ctx, &payload)
-            .await
-            .map_err(|failure| JobFailure::new(failure.status, failure.code, failure.detail))?;
+        let package = execute_release(
+            self.store.as_ref(),
+            self.artifacts.as_ref(),
+            ctx,
+            &payload,
+            self.hub.as_deref(),
+        )
+        .await
+        .map_err(|failure| JobFailure::new(failure.status, failure.code, failure.detail))?;
         serde_json::to_value(package).map_err(|err| {
             JobFailure::new(
                 500,
@@ -184,14 +203,59 @@ async fn execute_release(
     artifact_store: &dyn ArtifactStore,
     ctx: &JobContext,
     payload: &ReleaseJobPayload,
+    hub: Option<&PackageHubConfig>,
 ) -> Result<ReleasePackageRecord, ReleaseFailure> {
     match payload.mode.as_str() {
-        RELEASE_JOB_PUBLISH => execute_single(store, artifact_store, ctx, payload).await,
-        RELEASE_JOB_PUBLISH_BATCH => execute_batch(store, artifact_store, ctx, payload).await,
+        RELEASE_JOB_PUBLISH => execute_single(store, artifact_store, ctx, payload, hub).await,
+        RELEASE_JOB_PUBLISH_BATCH => execute_batch(store, artifact_store, ctx, payload, hub).await,
         other => Err(bad_request(
             crate::api::codes::ARTIFACT_INVALID,
             format!("unsupported release job mode `{other}`"),
         )),
+    }
+}
+
+/// 取件 + 校验摘要；Hub 稳定下载链接需要带 Bearer 令牌（其它来源走原路径）。
+async fn read_verified_artifact(
+    hub: Option<&PackageHubConfig>,
+    source: &str,
+    expected: Option<&str>,
+) -> Result<(Vec<u8>, String), PackageError> {
+    let Some(hub) = hub.filter(|hub| crate::infra::hub_url_matches(hub, source)) else {
+        return read_verified_package(source, expected).await;
+    };
+    let bytes =
+        crate::infra::read_hub_source(hub, source, MAX_PACKAGE_BYTES, FETCH_TIMEOUT).await?;
+    let actual = sha256_hex_bytes(&bytes);
+    if let Some(expected) = expected {
+        let expected_hex = parse_digest(expected).map_err(|detail| {
+            PackageError::DigestMismatch(format!("expected sha256 is malformed: {detail}"))
+        })?;
+        if actual != expected_hex {
+            return Err(PackageError::DigestMismatch(format!(
+                "artifact sha256 mismatch: expected {expected_hex} got {actual}"
+            )));
+        }
+    }
+    Ok((bytes, actual))
+}
+
+async fn read_package_source_with_hub(
+    hub: Option<&PackageHubConfig>,
+    source: &str,
+) -> Result<Vec<u8>, PackageError> {
+    if let Some(hub) = hub.filter(|hub| crate::infra::hub_url_matches(hub, source)) {
+        crate::infra::read_hub_source(hub, source, MAX_PACKAGE_BYTES, FETCH_TIMEOUT).await
+    } else {
+        read_package_source(source).await
+    }
+}
+
+/// 在 URL 的路径末尾追加后缀（保留 query / fragment）。
+fn append_url_suffix(url: &str, suffix: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(index) => format!("{}{}{}", &url[..index], suffix, &url[index..]),
+        None => format!("{url}{suffix}"),
     }
 }
 
@@ -230,6 +294,7 @@ async fn execute_single(
     artifact_store: &dyn ArtifactStore,
     ctx: &JobContext,
     payload: &ReleaseJobPayload,
+    hub: Option<&PackageHubConfig>,
 ) -> Result<ReleasePackageRecord, ReleaseFailure> {
     let artifact =
         payload.artifacts.first().cloned().ok_or_else(|| {
@@ -247,9 +312,12 @@ async fn execute_single(
         progress.message = Some("取包中（1/1）".to_string());
     })
     .await;
-    let (bytes, package_sha256) = read_verified_package(&artifact.artifact_url, Some(expected))
-        .await
-        .map_err(|err| bad_gateway(crate::api::codes::ARTIFACT_FETCH_FAILED, err.to_string()))?;
+    let (bytes, package_sha256) =
+        read_verified_artifact(hub, &artifact.artifact_url, Some(expected))
+            .await
+            .map_err(|err| {
+                bad_gateway(crate::api::codes::ARTIFACT_FETCH_FAILED, err.to_string())
+            })?;
     ctx.report(|progress| {
         progress.completed = 1;
         progress.message = Some("校验 / 镜像 / 落库中".to_string());
@@ -312,6 +380,7 @@ async fn execute_single(
             &payload.component,
             &version,
             &artifact.artifact_url,
+            hub,
         )
         .await;
     }
@@ -330,6 +399,7 @@ async fn execute_batch(
     artifact_store: &dyn ArtifactStore,
     ctx: &JobContext,
     payload: &ReleaseJobPayload,
+    hub: Option<&PackageHubConfig>,
 ) -> Result<ReleasePackageRecord, ReleaseFailure> {
     struct Prepared {
         version: String,
@@ -355,11 +425,12 @@ async fn execute_batch(
             progress.message = Some(format!("取包中（{}/{}）", index + 1, total));
         })
         .await;
-        let (bytes, package_sha256) = read_verified_package(&artifact.artifact_url, Some(expected))
-            .await
-            .map_err(|err| {
-                bad_gateway(crate::api::codes::ARTIFACT_FETCH_FAILED, err.to_string())
-            })?;
+        let (bytes, package_sha256) =
+            read_verified_artifact(hub, &artifact.artifact_url, Some(expected))
+                .await
+                .map_err(|err| {
+                    bad_gateway(crate::api::codes::ARTIFACT_FETCH_FAILED, err.to_string())
+                })?;
         ctx.report(|progress| progress.completed = (index + 1) as u32)
             .await;
         let (version, arch) = read_package_identity(&artifact.artifact_url, &bytes);
@@ -588,9 +659,10 @@ async fn mirror_knowledge_signature(
     component: &str,
     version: &str,
     artifact_url: &str,
+    hub: Option<&PackageHubConfig>,
 ) {
-    let signature_url = format!("{artifact_url}.sig");
-    let bytes = match read_package_source(&signature_url).await {
+    let signature_url = append_url_suffix(artifact_url, ".sig");
+    let bytes = match read_package_source_with_hub(hub, &signature_url).await {
         Ok(bytes) => bytes,
         Err(err) => {
             log::warn!(
@@ -857,6 +929,22 @@ mod tests {
             Some(crate::api::codes::RELEASE_PUBLISH_FAILED)
         );
         assert_eq!(view.error_status, Some(502));
+    }
+
+    #[test]
+    fn append_url_suffix_preserves_query_and_fragment() {
+        assert_eq!(
+            append_url_suffix("https://x/a.tar.gz", ".sig"),
+            "https://x/a.tar.gz.sig"
+        );
+        assert_eq!(
+            append_url_suffix("https://x/a.tar.gz?q=1", ".sig"),
+            "https://x/a.tar.gz.sig?q=1"
+        );
+        assert_eq!(
+            append_url_suffix("https://x/a.tar.gz?q=1#frag", ".sig"),
+            "https://x/a.tar.gz.sig?q=1#frag"
+        );
     }
 
     /// 保留期解析：未配置/空值用默认；显式 `0` 或脏值一律不清理（宁可不删）。

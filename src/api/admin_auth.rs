@@ -290,6 +290,7 @@ mod tests {
                 artifact_dir: dir.join("artifacts"),
                 object_storage: None,
                 package_sources: Vec::new(),
+                package_hub: None,
                 ca_cert: None,
                 protocol_version: "1.0".to_string(),
                 hmac_secret: "test-hmac-secret".to_string(),

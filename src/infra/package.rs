@@ -9,9 +9,9 @@
 //! `infra::artifacts`）仍留在本仓，不进共享 crate。
 
 pub use wist_release::package::{
-    MAX_PACKAGE_BYTES, PackageError, PlatformFamily, ReleaseArtifact, ReleasePackage,
-    artifact_filename, is_safe_path_segment, missing_platforms, normalize_platform,
-    normalize_version, package_id_for_sha256, platform_family, read_package_identity,
+    FETCH_TIMEOUT, MAX_PACKAGE_BYTES, PackageError, PlatformFamily, ReleaseArtifact,
+    ReleasePackage, artifact_filename, is_safe_path_segment, missing_platforms, normalize_platform,
+    normalize_version, package_id_for_sha256, parse_digest, platform_family, read_package_identity,
     read_package_name, read_source as read_package_source, read_source_package_name,
     read_verified_source as read_verified_package, validate_platforms,
 };

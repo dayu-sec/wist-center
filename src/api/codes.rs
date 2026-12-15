@@ -88,6 +88,7 @@ codes! {
     GATEWAY_QUARANTINE_FAILED => "gateway_quarantine_failed",
     GATEWAY_STATUS_UPDATE_FAILED => "gateway_status_update_failed",
     GATEWAY_STORE_UNAVAILABLE => "gateway_store_unavailable",
+    HUB_RESOLVE_FAILED => "hub_resolve_failed",
     INSTALL_ALL_UNAVAILABLE => "install_all_unavailable",
     INSTALL_TOKEN_EXPIRED => "install_token_expired",
     INVALID_ACTION => "invalid_action",

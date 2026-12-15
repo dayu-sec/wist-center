@@ -1467,6 +1467,7 @@ mod api_tests {
                 artifact_dir: std::env::temp_dir().join("wic-artifacts"),
                 object_storage: None,
                 package_sources: Vec::new(),
+                package_hub: None,
                 ca_cert: None,
                 protocol_version: "1.0".to_string(),
                 hmac_secret: "test-hmac-secret".to_string(),
