@@ -696,6 +696,10 @@ pub struct StoredAgent {
     /// 空表 = 旧版生产者不报 —— 中心页对旧报文保留上一次可信值（不擦成空）。
     #[serde(default)]
     pub investigations: Vec<wist_control::AgentInvestigationTask>,
+    /// 调查运行态：在飞命令 + 等待容量/当前排队数 + 配额快照。
+    /// `None` = 旧版生产者不报（保留上一次可信值，不擦成空）。
+    #[serde(default)]
+    pub investigation_runtime: Option<wist_control::AgentInvestigationRuntime>,
 }
 
 /// 单次状态上报落库参数（ReceiveGatewayStatusReport → store）。
@@ -1453,6 +1457,11 @@ impl FileStore {
                     && let Some(previous) = snapshot.agents.get(&agent.agent_id)
                 {
                     agent.investigations = previous.investigations.clone();
+                }
+                if agent.investigation_runtime.is_none()
+                    && let Some(previous) = snapshot.agents.get(&agent.agent_id)
+                {
+                    agent.investigation_runtime = previous.investigation_runtime.clone();
                 }
                 snapshot.agents.insert(agent.agent_id.clone(), agent);
             }
@@ -4455,6 +4464,7 @@ mod tests {
             investigation_capabilities: None,
         };
         let agent = StoredAgent {
+            investigation_runtime: None,
             investigations: Vec::new(),
             agent_id: "agent-1".to_string(),
             gateway_id: "gw-1".to_string(),
@@ -4494,6 +4504,69 @@ mod tests {
             "老报文不能把上一次可信的清单擦成 None"
         );
         let _ = fs::remove_file(path);
+    }
+
+    /// 调查运行态：新上报覆写；旧报文不报（`None`）保留上一次可信值。
+    #[test]
+    fn agent_status_keeps_the_investigation_runtime() {
+        let path = test_store_path();
+        let store = FileStore::new(&path);
+        let runtime = wist_control::AgentInvestigationRuntime {
+            in_flight: None,
+            queue_depth: 3,
+            queued: 1,
+            quota: wist_control::AgentInvestigationQuota {
+                limit: 12,
+                remaining: Some(7),
+                reset_at: None,
+            },
+        };
+        let agent = StoredAgent {
+            investigations: Vec::new(),
+            investigation_runtime: Some(runtime),
+            agent_id: "agent-1".to_string(),
+            gateway_id: "gw-1".to_string(),
+            instance_id: "inst-1".to_string(),
+            version: "0.4.0".to_string(),
+            status: "online".to_string(),
+            health: "healthy".to_string(),
+            memory_bytes: None,
+            cpu_percent: None,
+            admin_latency_ms: None,
+            last_seen_at: DateTime::now(),
+            node_id: None,
+            hostname: None,
+            ip_addresses: None,
+            data_manifest: None,
+        };
+        store
+            .upsert_agent_status("gw-1", std::slice::from_ref(&agent))
+            .expect("upsert agent status");
+        let stored = store.list_agents_by_gateway("gw-1").expect("list agents");
+        assert_eq!(
+            stored[0]
+                .investigation_runtime
+                .as_ref()
+                .map(|runtime| runtime.queued),
+            Some(1)
+        );
+
+        let mut without_runtime = agent;
+        without_runtime.investigation_runtime = None;
+        without_runtime.status = "offline".to_string();
+        store
+            .upsert_agent_status("gw-1", &[without_runtime])
+            .expect("upsert old-style report");
+        let stored = store.list_agents_by_gateway("gw-1").expect("list agents");
+        assert_eq!(stored[0].status, "offline");
+        assert_eq!(
+            stored[0]
+                .investigation_runtime
+                .as_ref()
+                .map(|runtime| runtime.queued),
+            Some(1),
+            "旧报文不报运行态时不得擦掉上一次可信值"
+        );
     }
 
     /// 存量快照（还没有 `data_manifest` 列）必须能反序列化：升中心不能把老库读挂。
@@ -4556,6 +4629,7 @@ mod tests {
             investigation_capabilities: None,
         };
         let agent = StoredAgent {
+            investigation_runtime: None,
             investigations: Vec::new(),
             agent_id: format!("agent-{nanos}"),
             gateway_id: gateway_id.clone(),

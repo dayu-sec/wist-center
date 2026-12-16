@@ -38,7 +38,7 @@ use super::{
     codes,
     commands::{
         INVESTIGATE_MIN_GWLINKD, INVESTIGATE_TOPICS, create_and_dispatch,
-        gwlinkd_supports_investigate,
+        gwlinkd_supports_investigate, normalize_investigate_on_busy,
     },
     error::ApiError,
     extract::ApiJson,
@@ -71,6 +71,9 @@ pub struct LaunchInvestigationRequest {
     /// 为什么查（审计与页面回显）；可省。
     #[serde(default)]
     pub reason: Option<String>,
+    /// 在飞时怎么办：缺省 / `reject` 直接拒绝；`queue` 排 FIFO 等待。
+    #[serde(default)]
+    pub on_busy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,6 +140,12 @@ struct DispatchResultView {
     result_status: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_flight: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota: Option<Value>,
 }
 
 // ── 处理器 ───────────────────────────────────────────────────────────────
@@ -194,6 +203,12 @@ pub async fn admin_launch_agent_investigation(
         .into_response();
     }
 
+    let on_busy = match normalize_investigate_on_busy(request.on_busy.as_deref()) {
+        Ok(on_busy) => on_busy,
+        Err(message) => {
+            return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
+        }
+    };
     // payload 只留「查什么」：`path` 不在词表里（见上方文档）。
     let mut payload = serde_json::Map::new();
     payload.insert("agent_id".to_string(), Value::String(agent_id.clone()));
@@ -207,6 +222,9 @@ pub async fn admin_launch_agent_investigation(
         if let Some(value) = value {
             payload.insert(key.to_string(), value);
         }
+    }
+    if let Some(value) = on_busy {
+        payload.insert("on_busy".to_string(), Value::String(value.to_string()));
     }
     match create_and_dispatch(
         &state,
@@ -310,6 +328,7 @@ pub async fn admin_show_agent_investigations(
         "gateway_id": gateway_id,
         "agent_id": agent_id,
         "reported_at": agent.last_seen_at,
+        "runtime": agent.investigation_runtime,
         "last_dispatch": last_dispatch,
         "tasks": views,
     }))
@@ -514,6 +533,35 @@ fn evidence_unauthorized() -> Response {
     .into_response()
 }
 
+/// 从网关回执原文（`target_commands.result_body`）里取出给调用方的结构化字段。
+///
+/// 网关 `202` 回执带 `quota`，`409 investigation_in_flight` 带 `retry_after_seconds` +
+/// `in_flight` + `quota`，`429` 带 `quota`；gwlinkd 把原文带回中心，这里按需提取，
+/// 不改中心命令表结构（真值仍是 `result_body`）。
+#[derive(Debug, Default)]
+pub(super) struct DispatchDetails {
+    pub(super) retry_after_seconds: Option<u64>,
+    pub(super) in_flight: Option<Value>,
+    pub(super) quota: Option<Value>,
+}
+
+pub(super) fn dispatch_details(result_body: Option<&str>) -> DispatchDetails {
+    let Some(value) = result_body.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
+        return DispatchDetails::default();
+    };
+    DispatchDetails {
+        retry_after_seconds: value.get("retry_after_seconds").and_then(Value::as_u64),
+        in_flight: value
+            .get("in_flight")
+            .filter(|value| value.is_object())
+            .cloned(),
+        quota: value
+            .get("quota")
+            .filter(|value| value.is_object())
+            .cloned(),
+    }
+}
+
 pub(super) fn task_state(task: &wist_control::AgentInvestigationTask) -> &'static str {
     // `expired` / `superseded` 也写了 `acked_at`，但它们**没执行过** —— 并进 `acked`
     // 会把「命令丢了」显示成「做完了」（与网关队列页同一口径）。
@@ -574,12 +622,20 @@ async fn last_dispatch(
                 .into_iter()
                 .find(|target| target.target_id == gateway_id)
         });
+    let details = dispatch_details(
+        target
+            .as_ref()
+            .and_then(|target| target.result_body.as_deref()),
+    );
     Ok(Some(DispatchResultView {
         command_id: command.command_id,
         state: command.state,
         requested_at: command.created_at,
         result_status: target.as_ref().and_then(|target| target.result_status),
         result_error: target.and_then(|target| target.result_error),
+        retry_after_seconds: details.retry_after_seconds,
+        in_flight: details.in_flight,
+        quota: details.quota,
     }))
 }
 
@@ -714,6 +770,7 @@ mod tests {
             .upsert_agent_status(
                 "gw-001",
                 &[StoredAgent {
+                    investigation_runtime: None,
                     investigations: vec![wist_control::AgentInvestigationTask {
                         command_id: "cmd_live_1".to_string(),
                         topic: "disk".to_string(),

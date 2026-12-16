@@ -93,6 +93,24 @@ pub(super) fn gwlinkd_supports_investigate(version: Option<&str>) -> Option<bool
     gwlinkd_at_least(version, INVESTIGATE_MIN_GWLINKD)
 }
 
+/// 调查在飞策略的闭集：缺省由网关按 `reject`。
+pub(crate) const INVESTIGATE_ON_BUSY: &[&str] = &["reject", "queue"];
+
+/// 校验 `on_busy`：缺省 / `null` = 不传（由网关默认 `reject`）；其它值必须在闭集内。
+pub(crate) fn normalize_investigate_on_busy(
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    match raw.map(str::trim) {
+        None => Ok(None),
+        Some("reject") => Ok(Some("reject")),
+        Some("queue") => Ok(Some("queue")),
+        Some(other) => Err(format!(
+            "unknown on_busy {other:?} (known: {})",
+            INVESTIGATE_ON_BUSY.join(", ")
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct KindSpec {
     /// 调用方词表里的种类。
@@ -182,6 +200,14 @@ fn wire_for(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>
                 if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
                     body.insert(key.to_string(), value.clone());
                 }
+            }
+            if let Some(value) = payload.get("on_busy").filter(|value| !value.is_null()) {
+                let raw = value.as_str()?;
+                let on_busy = normalize_investigate_on_busy(Some(raw)).ok()?;
+                body.insert(
+                    "on_busy".to_string(),
+                    Value::String(on_busy.unwrap_or("reject").to_string()),
+                );
             }
             Some((
                 crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
@@ -1979,6 +2005,7 @@ mod investigate_tests {
             "min_size": 0,
             "depth": 16,
             "max_seconds": 120,
+            "on_busy": "queue",
         });
         let (wire_kind, body) = wire_for("gateway.agent-investigate", &payload).expect("wire");
         assert_eq!(wire_kind, crate::wparse_proxy::KIND_INVESTIGATE_AGENT);
@@ -1986,6 +2013,7 @@ mod investigate_tests {
         assert_eq!(body["agent_id"], "agent-1");
         assert_eq!(body["topic"], "disk");
         assert_eq!(body["top"], 10);
+        assert_eq!(body["on_busy"], "queue");
         assert!(
             body.get("command_id").is_none(),
             "幂等比较用的 payload 里不能有随机 id"
@@ -2022,6 +2050,14 @@ mod investigate_tests {
             )
             .is_none(),
             "agent_id 不能空白"
+        );
+        assert!(
+            wire_for(
+                "gateway.agent-investigate",
+                &json!({"agent_id": "a", "topic": "disk", "on_busy": "wait"})
+            )
+            .is_none(),
+            "on_busy 闭集之外必须被拒"
         );
     }
 

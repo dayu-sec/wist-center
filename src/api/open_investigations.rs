@@ -36,11 +36,11 @@ use wist_control::types::DateTime;
 
 use super::{
     ApiState, PeerConnectInfo,
-    agent_investigations::task_state,
+    agent_investigations::{dispatch_details, task_state},
     codes,
     commands::{
         INVESTIGATE_MIN_GWLINKD, create_and_dispatch_idempotent, gwlinkd_supports_investigate,
-        idempotency_key,
+        idempotency_key, normalize_investigate_on_busy,
     },
     error::ApiError,
     extract::ApiJson,
@@ -72,6 +72,9 @@ pub struct OpenLaunchInvestigationRequest {
     pub topic: String,
     #[serde(default)]
     pub external_ref: Option<String>,
+    /// 在飞时怎么办：缺省 / `reject` 直接拒绝；`queue` 排 FIFO 等待。
+    #[serde(default)]
+    pub on_busy: Option<String>,
 }
 
 /// `POST /api/v1/open/investigations?dry_run=true`
@@ -111,6 +114,12 @@ struct DispatchView {
     result_status: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_flight: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota: Option<Value>,
 }
 
 // ── 处理器 ───────────────────────────────────────────────────────────────
@@ -149,6 +158,12 @@ pub async fn open_launch_investigation(
         )
         .into_response();
     }
+    let on_busy = match normalize_investigate_on_busy(request.on_busy.as_deref()) {
+        Ok(on_busy) => on_busy,
+        Err(message) => {
+            return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
+        }
+    };
     let external_ref = request
         .external_ref
         .as_deref()
@@ -206,6 +221,7 @@ pub async fn open_launch_investigation(
                 "gateway_id": gateway_id,
                 "topic": topic,
                 "external_ref": external_ref,
+                "on_busy": on_busy,
                 "state": "validated",
                 "target": { "type": "gateway", "ids": [gateway_id] },
             })),
@@ -219,6 +235,9 @@ pub async fn open_launch_investigation(
     payload.insert("topic".to_string(), Value::String(topic.to_string()));
     if let Some(value) = external_ref {
         payload.insert("external_ref".to_string(), Value::String(value.to_string()));
+    }
+    if let Some(value) = on_busy {
+        payload.insert("on_busy".to_string(), Value::String(value.to_string()));
     }
 
     match create_and_dispatch_idempotent(
@@ -249,6 +268,7 @@ pub async fn open_launch_investigation(
                     "gateway_id": gateway_id,
                     "topic": topic,
                     "external_ref": external_ref,
+                    "on_busy": on_busy,
                     "state": command.state,
                     "target": { "type": "gateway", "ids": [gateway_id] },
                     "evidence": evidence_pointer(&command.command_id),
@@ -326,27 +346,30 @@ pub async fn open_show_investigation(
         .cloned()
         .unwrap_or_else(|| "?".to_string());
 
-    let task = match state.store.list_agents_by_gateway(&gateway_id).await {
+    let (runtime, task) = match state.store.list_agents_by_gateway(&gateway_id).await {
         Ok(agents) => agents
             .into_iter()
             .find(|agent| agent.agent_id == agent_id)
-            .and_then(|agent| {
-                agent
+            .map(|agent| {
+                let runtime = agent.investigation_runtime;
+                let task = agent
                     .investigations
                     .into_iter()
                     .find(|task| task.command_id == command.command_id)
+                    .map(|task| {
+                        let state = task_state(&task);
+                        TaskView {
+                            state,
+                            requested_at: task.requested_at,
+                            claimed_at: task.claimed_at,
+                            acked_at: task.acked_at,
+                            outcome: task.outcome,
+                            detail: task.detail,
+                        }
+                    });
+                (runtime, task)
             })
-            .map(|task| {
-                let state = task_state(&task);
-                TaskView {
-                    state,
-                    requested_at: task.requested_at,
-                    claimed_at: task.claimed_at,
-                    acked_at: task.acked_at,
-                    outcome: task.outcome,
-                    detail: task.detail,
-                }
-            }),
+            .unwrap_or((None, None)),
         Err(err) => {
             return ApiError::internal_with(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -361,10 +384,16 @@ pub async fn open_show_investigation(
         Ok(targets) => targets
             .into_iter()
             .find(|target| target.target_id == gateway_id)
-            .map(|target| DispatchView {
-                state: target.state,
-                result_status: target.result_status,
-                result_error: target.result_error,
+            .map(|target| {
+                let details = dispatch_details(target.result_body.as_deref());
+                DispatchView {
+                    state: target.state,
+                    result_status: target.result_status,
+                    result_error: target.result_error,
+                    retry_after_seconds: details.retry_after_seconds,
+                    in_flight: details.in_flight,
+                    quota: details.quota,
+                }
             }),
         Err(err) => {
             return ApiError::internal_with(
@@ -383,10 +412,12 @@ pub async fn open_show_investigation(
         "gateway_id": gateway_id,
         "topic": command.payload.get("topic").cloned().unwrap_or(Value::Null),
         "external_ref": command.payload.get("external_ref").cloned().unwrap_or(Value::Null),
+        "on_busy": command.payload.get("on_busy").cloned().unwrap_or(Value::Null),
         "state": command.state,
         "requested_at": command.created_at,
         "dispatched_at": command.dispatched_at,
         "target": target,
+        "runtime": runtime,
         "task": task,
         "evidence": evidence_pointer(&command.command_id),
     }))
@@ -586,6 +617,7 @@ mod tests {
             .upsert_agent_status(
                 "gw-001",
                 &[StoredAgent {
+                    investigation_runtime: None,
                     investigations: Vec::new(),
                     agent_id: "agent-1".to_string(),
                     gateway_id: "gw-001".to_string(),
@@ -801,6 +833,39 @@ mod tests {
         );
     }
 
+    /// `on_busy` 在开放面就被校验（闭集），dry_run 也回显；非法值直接 400。
+    #[tokio::test]
+    async fn dry_run_validates_and_echoes_on_busy() {
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent(&state).await;
+        let mut body: Value = serde_json::from_str(&launch_body()).expect("launch body");
+        body["on_busy"] = json!("queue");
+        let (status, response) = send(
+            &state,
+            Some("wcr_open"),
+            Some("dry-on-busy"),
+            "POST",
+            "/api/v1/open/investigations?dry_run=true",
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(response["on_busy"], "queue");
+
+        body["on_busy"] = json!("wait");
+        let (status, response) = send(
+            &state,
+            Some("wcr_open"),
+            Some("dry-on-busy-bad"),
+            "POST",
+            "/api/v1/open/investigations?dry_run=true",
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "command_payload_invalid");
+    }
+
     /// dry_run 不是「免校验」：寻址不存在仍然要 404。
     #[tokio::test]
     async fn dry_run_still_validates_addressing() {
@@ -992,6 +1057,24 @@ mod tests {
                         outcome: None,
                         detail: Some("已取走，扫描中".to_string()),
                     }],
+                    investigation_runtime: Some(wist_control::AgentInvestigationRuntime {
+                        in_flight: Some(wist_control::AgentInvestigationTask {
+                            command_id: "cmd_open_1".to_string(),
+                            topic: "disk".to_string(),
+                            requested_at: now.clone(),
+                            claimed_at: Some(now.clone()),
+                            acked_at: None,
+                            outcome: None,
+                            detail: Some("已取走，扫描中".to_string()),
+                        }),
+                        queue_depth: 3,
+                        queued: 1,
+                        quota: wist_control::AgentInvestigationQuota {
+                            limit: 12,
+                            remaining: Some(5),
+                            reset_at: Some(now.clone()),
+                        },
+                    }),
                     agent_id: "agent-1".to_string(),
                     gateway_id: "gw-001".to_string(),
                     instance_id: "inst-1".to_string(),
@@ -1056,6 +1139,87 @@ mod tests {
         assert_eq!(body["task"]["detail"], "已取走，扫描中");
         assert_eq!(body["evidence"]["service"], "wist-field");
         assert_eq!(body["evidence"]["cmd_id"], "cmd_open_1");
+        assert_eq!(body["runtime"]["queue_depth"], 3);
+        assert_eq!(body["runtime"]["queued"], 1);
+        assert_eq!(body["runtime"]["in_flight"]["command_id"], "cmd_open_1");
+        assert_eq!(body["runtime"]["quota"]["remaining"], 5);
+    }
+
+    /// 网关 409 / 202 的结构化字段随 `target.result_body` 回到开放面，
+    /// 不必拆 `result_error` 句子。
+    #[tokio::test]
+    async fn status_passes_through_gateway_quota_and_retry_fields() {
+        use crate::infra::{
+            COMMAND_STATE_FAILED, CommandRecord, TARGET_STATE_FAILED, TargetCommandRecord,
+        };
+
+        let state = test_state(verifier_with("wcr_open", &["agent-1"]));
+        seed_agent(&state).await;
+        let now = DateTime::now();
+        let result_body = json!({
+            "error": {"code": "investigation_in_flight", "message": "still running"},
+            "retry_after_seconds": 37,
+            "in_flight": {"command_id": "cmd_prev", "topic": "accounts"},
+            "quota": {"limit": 12, "remaining": 5, "reset_at": "2026-12-16T10:00:00Z"}
+        })
+        .to_string();
+        state
+            .store
+            .insert_command(
+                &CommandRecord {
+                    command_id: "cmd_open_2".to_string(),
+                    request_id: "case-2".to_string(),
+                    kind: "gateway.agent-investigate".to_string(),
+                    target_type: "gateway".to_string(),
+                    target_ids: vec!["gw-001".to_string()],
+                    payload: json!({"agent_id": "agent-1", "topic": "disk", "on_busy": "reject"}),
+                    reason: None,
+                    requested_by: Some("svc-siem".to_string()),
+                    state: COMMAND_STATE_FAILED.to_string(),
+                    created_by: "svc-siem".to_string(),
+                    created_at: now.clone(),
+                    dispatched_at: Some(now.clone()),
+                    dispatched_by: Some("svc-siem".to_string()),
+                    expires_at: None,
+                    cancelled_at: None,
+                    last_error: None,
+                },
+                &[TargetCommandRecord {
+                    target_command_id: "tcmd_2".to_string(),
+                    command_id: "cmd_open_2".to_string(),
+                    target_id: "gw-001".to_string(),
+                    gateway_id: "gw-001".to_string(),
+                    wire_kind: "investigate-agent".to_string(),
+                    state: TARGET_STATE_FAILED.to_string(),
+                    attempts: 1,
+                    result_status: Some(409),
+                    result_error: Some("investigation_in_flight: still running".to_string()),
+                    result_body: Some(result_body),
+                    created_at: now.clone(),
+                    updated_at: now,
+                }],
+            )
+            .await
+            .expect("insert command");
+
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            None,
+            "GET",
+            &format!("{BASE}/cmd_open_2"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["on_busy"], "reject");
+        assert_eq!(body["target"]["result_status"], 409);
+        assert_eq!(body["target"]["retry_after_seconds"], 37);
+        assert_eq!(body["target"]["in_flight"]["command_id"], "cmd_prev");
+        assert_eq!(body["target"]["in_flight"]["topic"], "accounts");
+        assert_eq!(body["target"]["quota"]["limit"], 12);
+        assert_eq!(body["target"]["quota"]["remaining"], 5);
+        assert_eq!(body["target"]["quota"]["reset_at"], "2026-12-16T10:00:00Z");
     }
 
     /// 401 也要带 CORS：否则浏览器只会看到 `failed to fetch`，看不到
@@ -1225,6 +1389,7 @@ mod tests {
             .upsert_agent_status(
                 "gw-001",
                 &[StoredAgent {
+                    investigation_runtime: None,
                     investigations: Vec::new(),
                     agent_id: "agent-2".to_string(),
                     gateway_id: "gw-001".to_string(),
@@ -1402,6 +1567,7 @@ mod tests {
             .upsert_agent_status(
                 "gw-002",
                 &[StoredAgent {
+                    investigation_runtime: None,
                     investigations: Vec::new(),
                     agent_id: "agent-2".to_string(),
                     gateway_id: "gw-002".to_string(),

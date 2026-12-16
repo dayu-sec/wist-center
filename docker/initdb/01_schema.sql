@@ -152,7 +152,9 @@ CREATE TABLE IF NOT EXISTS agent_status (
   -- 旧版生产者不报 → NULL（不是空对象：中心页据此区分「还没上报」与「确实没有数据」）。
   data_manifest JSONB,
   -- 调查任务状态（最近几条命令跑到哪了）；空数组不擦旧值（同 data_manifest 口径）。
-  investigations JSONB
+  investigations JSONB,
+  -- 调查运行态（在飞 + 队列容量/排队数 + 配额）；NULL = 旧生产者不报，不擦旧值。
+  investigation_runtime JSONB
 );
 CREATE INDEX IF NOT EXISTS idx_agent_status_gateway ON agent_status (gateway_id);
 
@@ -163,6 +165,7 @@ ALTER TABLE agent_status ADD COLUMN IF NOT EXISTS hostname TEXT;
 ALTER TABLE agent_status ADD COLUMN IF NOT EXISTS ip_addresses TEXT[];
 ALTER TABLE agent_status ADD COLUMN IF NOT EXISTS data_manifest JSONB;
 ALTER TABLE agent_status ADD COLUMN IF NOT EXISTS investigations JSONB;
+ALTER TABLE agent_status ADD COLUMN IF NOT EXISTS investigation_runtime JSONB;
 
 -- 网关生命周期转变历史（append-only 过程记录）。
 CREATE TABLE IF NOT EXISTS gateway_lifecycle_events (

@@ -85,6 +85,7 @@ pub async fn submit_agent_status(
                     ip_addresses: agent.ip_addresses.clone(),
                     data_manifest: agent.data_manifest.clone(),
                     investigations: agent.investigations.clone(),
+                    investigation_runtime: agent.investigation_runtime.clone(),
                 })
                 .collect();
             if let Err(err) = state

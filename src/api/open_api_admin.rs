@@ -1343,7 +1343,8 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "capabilities_reported": { "type": "boolean" },
                         "capabilities": { "type": "array", "items": { "type": "string" } },
                         "usable_topics": { "type": "array", "items": { "type": "string" } },
-                        "reason": { "type": ["string", "null"], "description": "未上报时的原因；grant_reported=false 不等于全关" }
+                        "reason": { "type": ["string", "null"], "description": "未上报时的原因；grant_reported=false 不等于全关" },
+                        "investigation_runtime": { "$ref": "#/components/schemas/OpenInvestigationRuntime" }
                     }
                 },
                 "OpenInvestigationGrants": {
@@ -1376,7 +1377,36 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "capabilities_reported": { "type": "boolean" },
                         "capabilities": { "type": "array", "items": { "type": "string" } },
                         "usable_topics": { "type": "array", "items": { "type": "string" } },
-                        "reason": { "type": ["string", "null"], "description": "未上报时的原因；grant_reported=false 不等于全关" }
+                        "reason": { "type": ["string", "null"], "description": "未上报时的原因；grant_reported=false 不等于全关" },
+                        "investigation_runtime": { "$ref": "#/components/schemas/OpenInvestigationRuntime" }
+                    }
+                },
+                "OpenInvestigationRuntime": {
+                    "type": ["object", "null"],
+                    "description": "网关上报的调查运行态（≤60s 新鲜度）：在飞队列头、等待容量/排队数、配额快照。null = 旧网关还没上报。",
+                    "properties": {
+                        "in_flight": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "command_id": { "type": "string" },
+                                "topic": { "type": "string" },
+                                "requested_at": { "type": "string", "format": "date-time" },
+                                "claimed_at": { "type": ["string", "null"], "format": "date-time" },
+                                "acked_at": { "type": ["string", "null"], "format": "date-time" },
+                                "outcome": { "type": ["string", "null"] },
+                                "detail": { "type": ["string", "null"] }
+                            }
+                        },
+                        "queue_depth": { "type": "integer", "description": "等待队列容量（不含在飞那条；固定 3）" },
+                        "queued": { "type": "integer", "description": "当前等待条数（不含在飞那条）" },
+                        "quota": {
+                            "type": "object",
+                            "properties": {
+                                "limit": { "type": "integer" },
+                                "remaining": { "type": ["integer", "null"] },
+                                "reset_at": { "type": ["string", "null"], "format": "date-time" }
+                            }
+                        }
                     }
                 },
                 "OpenLaunchInvestigationRequest": {
@@ -1404,6 +1434,12 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                             "type": "string",
                             "maxLength": 200,
                             "description": "调用方自己的工单 / 事件号（只做对账，不随 wire 下发）"
+                        },
+                        "on_busy": {
+                            "type": "string",
+                            "enum": ["reject", "queue"],
+                            "default": "reject",
+                            "description": "同一主机已有未回执调查时的行为：reject 直接 409；queue 排 FIFO 等待（深度由网关固定为 3）"
                         }
                     }
                 },
@@ -1415,6 +1451,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "gateway_id": { "type": "string" },
                         "topic": { "type": "string" },
                         "external_ref": { "type": ["string", "null"] },
+                        "on_busy": { "type": ["string", "null"], "enum": ["reject", "queue", null] },
                         "state": { "type": "string", "description": "中心命令聚合状态（如 queued）" },
                         "target": {
                             "type": "object",
@@ -1435,6 +1472,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "gateway_id": { "type": "string" },
                         "topic": { "type": "string" },
                         "external_ref": { "type": ["string", "null"] },
+                        "on_busy": { "type": ["string", "null"], "enum": ["reject", "queue", null] },
                         "state": { "type": "string", "enum": ["validated"] },
                         "target": {
                             "type": "object",
@@ -1453,16 +1491,41 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "gateway_id": { "type": "string" },
                         "topic": { "type": "string" },
                         "external_ref": { "type": ["string", "null"] },
+                        "on_busy": { "type": ["string", "null"], "enum": ["reject", "queue", null] },
                         "state": { "type": "string" },
                         "requested_at": { "type": "string", "format": "date-time" },
                         "dispatched_at": { "type": ["string", "null"], "format": "date-time" },
+                        "runtime": { "$ref": "#/components/schemas/OpenInvestigationRuntime" },
                         "target": {
                             "type": ["object", "null"],
                             "description": "下发回执（中心命令队列）",
                             "properties": {
                                 "state": { "type": "string" },
                                 "result_status": { "type": ["integer", "null"] },
-                                "result_error": { "type": ["string", "null"] }
+                                "result_error": { "type": ["string", "null"] },
+                                "retry_after_seconds": {
+                                    "type": ["integer", "null"],
+                                    "description": "409 investigation_in_flight 时按在飞命令估算的等待秒数"
+                                },
+                                "in_flight": {
+                                    "type": ["object", "null"],
+                                    "description": "409 时被拦住的那条在飞命令",
+                                    "properties": {
+                                        "command_id": { "type": "string" },
+                                        "topic": { "type": "string" },
+                                        "requested_at": { "type": ["string", "null"], "format": "date-time" },
+                                        "claimed_at": { "type": ["string", "null"], "format": "date-time" }
+                                    }
+                                },
+                                "quota": {
+                                    "type": ["object", "null"],
+                                    "description": "网关受理（202）或拒绝（409/429）时的配额快照",
+                                    "properties": {
+                                        "limit": { "type": "integer" },
+                                        "remaining": { "type": ["integer", "null"] },
+                                        "reset_at": { "type": ["string", "null"], "format": "date-time" }
+                                    }
+                                }
                             }
                         },
                         "task": {
@@ -1563,7 +1626,7 @@ mod tests {
         let properties = request["properties"].as_object().expect("properties");
         assert_eq!(
             properties.keys().cloned().collect::<Vec<_>>(),
-            vec!["customer_id", "external_ref", "host_ip", "topic"]
+            vec!["customer_id", "external_ref", "host_ip", "on_busy", "topic"]
         );
         // 旧设计的两层包装与题面参数都不该再出现。
         assert!(

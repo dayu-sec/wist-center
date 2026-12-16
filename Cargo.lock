@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "wist-center"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -4294,9 +4294,9 @@ dependencies = [
 
 [[package]]
 name = "wist-control"
-version = "0.25.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eefc3dd6b2ea753baad64a5bc1c6dc8d4110ed75c076347247014a8fdcbf9b5"
+checksum = "9e859bd11a664db024a68842548c856cc8708a6025764568611ae038aed317b1"
 dependencies = [
  "chrono",
  "jumo-derive",

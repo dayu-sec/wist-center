@@ -443,6 +443,8 @@ struct AgentGrantView {
     capabilities: Vec<String>,
     usable_topics: Vec<String>,
     reason: Option<&'static str>,
+    /// 网关上报的调查运行态（在飞 / 容量 / 配额）；`None` = 旧网关还没上报。
+    investigation_runtime: Option<wist_control::AgentInvestigationRuntime>,
 }
 
 impl AgentGrantView {
@@ -484,6 +486,7 @@ impl AgentGrantView {
             capabilities: capabilities.unwrap_or_default(),
             usable_topics: usable.unwrap_or_default(),
             reason,
+            investigation_runtime: agent.investigation_runtime.clone(),
         }
     }
 }
@@ -561,6 +564,7 @@ mod tests {
 
     fn agent(ips: Option<Vec<&str>>) -> StoredAgent {
         StoredAgent {
+            investigation_runtime: None,
             agent_id: "agent-1".to_string(),
             gateway_id: "gw-1".to_string(),
             instance_id: "inst-1".to_string(),
@@ -645,6 +649,27 @@ mod tests {
     fn grant_view_matches_the_openapi_schema() {
         let stored = agent(None);
         let value = serde_json::to_value(AgentGrantView::new(&stored, None)).expect("serialize");
+        assert_view_matches_schema(value, "OpenInvestigationAgentGrant");
+    }
+
+    /// 调查运行态随授权视图透出：开放面在发起前就能看到在飞 / 容量 / 剩余配额。
+    #[test]
+    fn grant_view_exposes_investigation_runtime() {
+        let mut stored = agent(Some(vec!["en0 192.168.1.5/24"]));
+        stored.investigation_runtime = Some(wist_control::AgentInvestigationRuntime {
+            in_flight: None,
+            queue_depth: 3,
+            queued: 2,
+            quota: wist_control::AgentInvestigationQuota {
+                limit: 12,
+                remaining: Some(4),
+                reset_at: None,
+            },
+        });
+        let value = serde_json::to_value(AgentGrantView::new(&stored, None)).expect("serialize");
+        assert_eq!(value["investigation_runtime"]["queue_depth"], 3);
+        assert_eq!(value["investigation_runtime"]["queued"], 2);
+        assert_eq!(value["investigation_runtime"]["quota"]["remaining"], 4);
         assert_view_matches_schema(value, "OpenInvestigationAgentGrant");
     }
 

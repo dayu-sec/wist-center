@@ -931,6 +931,7 @@ mod tests {
     #[test]
     fn agent_host_info_is_omitted_when_unknown() {
         let agent = StoredAgent {
+            investigation_runtime: None,
             investigations: Vec::new(),
             agent_id: "agent-1".to_string(),
             gateway_id: "gw-x".to_string(),
@@ -958,6 +959,7 @@ mod tests {
     #[test]
     fn agent_host_info_uses_hostname_when_only_ipv6_is_available() {
         let agent = StoredAgent {
+            investigation_runtime: None,
             investigations: Vec::new(),
             agent_id: "agent-1".to_string(),
             gateway_id: "gw-x".to_string(),
@@ -993,6 +995,7 @@ mod tests {
     #[test]
     fn renders_agent_lines() {
         let agent = StoredAgent {
+            investigation_runtime: None,
             investigations: Vec::new(),
             agent_id: "agent-1".to_string(),
             gateway_id: "gw-x".to_string(),

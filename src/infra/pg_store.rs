@@ -252,6 +252,7 @@ struct AgentRow {
     ip_addresses: Option<Vec<String>>,
     data_manifest: Option<serde_json::Value>,
     investigations: Option<serde_json::Value>,
+    investigation_runtime: Option<serde_json::Value>,
 }
 
 impl AgentRow {
@@ -280,6 +281,9 @@ impl AgentRow {
                 .investigations
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default(),
+            investigation_runtime: self
+                .investigation_runtime
+                .and_then(|value| serde_json::from_value(value).ok()),
         }
     }
 }
@@ -350,8 +354,8 @@ const AGENT_STATUS_UPSERT_SQL: &str = r#"
 INSERT INTO agent_status
     (agent_id, gateway_id, instance_id, version, status, health,
      memory_bytes, cpu_percent, admin_latency_ms, last_seen_at,
-     node_id, hostname, ip_addresses, data_manifest, investigations)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+     node_id, hostname, ip_addresses, data_manifest, investigations, investigation_runtime)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 ON CONFLICT (agent_id) DO UPDATE SET
     gateway_id = EXCLUDED.gateway_id,
     instance_id = EXCLUDED.instance_id,
@@ -367,7 +371,9 @@ ON CONFLICT (agent_id) DO UPDATE SET
     ip_addresses = EXCLUDED.ip_addresses,
     data_manifest = COALESCE(EXCLUDED.data_manifest, agent_status.data_manifest),
     investigations = COALESCE(
-        NULLIF(EXCLUDED.investigations, '[]'::jsonb), agent_status.investigations)
+        NULLIF(EXCLUDED.investigations, '[]'::jsonb), agent_status.investigations),
+    investigation_runtime = COALESCE(
+        EXCLUDED.investigation_runtime, agent_status.investigation_runtime)
 "#;
 
 #[async_trait::async_trait]
@@ -807,6 +813,12 @@ impl Store for PgStore {
                 .source_err(StoreReason::Json, "serialize agent data manifest")?;
             let investigations = serde_json::to_value(&agent.investigations)
                 .source_err(StoreReason::Json, "serialize agent investigations")?;
+            let investigation_runtime = agent
+                .investigation_runtime
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .source_err(StoreReason::Json, "serialize agent investigation runtime")?;
             // 旧 / 降级生产者不带清单（`NULL`）：保留上一次可信值，不把中心页擦成「从未上报」。
             // 新网关总是 `Some`（哪怕空列表），所以 `NULL` 只可能来自旧报文。
             sqlx::query(AGENT_STATUS_UPSERT_SQL)
@@ -825,6 +837,7 @@ impl Store for PgStore {
                 .bind(agent.ip_addresses.as_deref())
                 .bind(data_manifest)
                 .bind(investigations)
+                .bind(investigation_runtime)
                 .execute(&self.pool)
                 .await
                 .source_raw_err(StoreReason::Sql, "upsert agent status")?;
@@ -839,7 +852,7 @@ impl Store for PgStore {
         let rows: Vec<AgentRow> = sqlx::query_as(
             "SELECT agent_id, gateway_id, instance_id, version, status, health, \
                     memory_bytes, cpu_percent, admin_latency_ms, last_seen_at, \
-                    node_id, hostname, ip_addresses, data_manifest, investigations \
+                    node_id, hostname, ip_addresses, data_manifest, investigations, investigation_runtime \
              FROM agent_status WHERE gateway_id = $1 ORDER BY agent_id",
         )
         .bind(gateway_id)
@@ -853,7 +866,7 @@ impl Store for PgStore {
         let rows: Vec<AgentRow> = sqlx::query_as(
             "SELECT agent_id, gateway_id, instance_id, version, status, health, \
                     memory_bytes, cpu_percent, admin_latency_ms, last_seen_at, \
-                    node_id, hostname, ip_addresses, data_manifest, investigations \
+                    node_id, hostname, ip_addresses, data_manifest, investigations, investigation_runtime \
              FROM agent_status ORDER BY gateway_id, agent_id",
         )
         .fetch_all(&self.pool)
@@ -2050,12 +2063,16 @@ mod tests {
         );
         assert_eq!(
             sql.matches('$').count(),
-            15,
-            "占位符个数与 15 个 bind 必须一致"
+            16,
+            "占位符个数与 16 个 bind 必须一致"
         );
         assert!(
             sql.contains("investigations = COALESCE("),
             "investigations 的空表不擦旧值那一段丢了"
+        );
+        assert!(
+            sql.contains("investigation_runtime = COALESCE("),
+            "investigation_runtime 的 NULL 不擦旧值那一段丢了"
         );
     }
 
@@ -2231,6 +2248,7 @@ mod tests {
         .expect("build manifest");
 
         let agent = StoredAgent {
+            investigation_runtime: None,
             investigations: Vec::new(),
             agent_id: agent_id.clone(),
             gateway_id: gateway_id.clone(),

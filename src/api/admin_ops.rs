@@ -3308,7 +3308,8 @@ pub async fn admin_list_gateway_agents(
     let views: Vec<AgentRuntimeStatus> = agents
         .into_iter()
         .map(|agent| AgentRuntimeStatus {
-            investigations: Vec::new(),
+            investigations: agent.investigations,
+            investigation_runtime: agent.investigation_runtime,
             agent_id: agent.agent_id,
             instance_id: agent.instance_id,
             version: agent.version,
@@ -8950,6 +8951,7 @@ mod tests {
             .upsert_agent_status(
                 "gw-001",
                 &[crate::infra::StoredAgent {
+                    investigation_runtime: None,
                     investigations: Vec::new(),
                     agent_id: "agent-1".to_string(),
                     gateway_id: "gw-001".to_string(),
