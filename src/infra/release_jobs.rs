@@ -362,7 +362,7 @@ async fn execute_single(
         ));
     }
     let platform = (!package_arch.is_empty()).then_some(package_arch.as_str());
-    record_verified_release(
+    record_verified_release_and_mirror(
         store,
         artifact_store,
         &payload.component,
@@ -371,19 +371,9 @@ async fn execute_single(
         bytes,
         &package_sha256,
         platform,
+        hub,
     )
     .await?;
-    // 知识库包的签名旁文件（`<来源>.sig`）一并镜像：gwlinkd 会把制品与 `.sig` 一起取到网关。
-    if payload.component == KNOWLEDGE_COMPONENT {
-        mirror_knowledge_signature(
-            artifact_store,
-            &payload.component,
-            &version,
-            &artifact.artifact_url,
-            hub,
-        )
-        .await;
-    }
     load_release_package(store, &payload.component, &version)
         .await
         .map_err(|err| internal(crate::api::codes::RELEASE_LIST_FAILED, err.to_string()))?
@@ -513,7 +503,7 @@ async fn execute_batch(
         .await;
     for item in prepared {
         let platform = (!item.arch.is_empty()).then_some(item.arch.as_str());
-        record_verified_release(
+        record_verified_release_and_mirror(
             store,
             artifact_store,
             &payload.component,
@@ -522,6 +512,7 @@ async fn execute_batch(
             item.bytes,
             &item.package_sha256,
             platform,
+            hub,
         )
         .await?;
     }
@@ -641,6 +632,37 @@ async fn record_verified_release(
         })
 }
 
+/// 记录已验证制品，并在知识库组件上镜像 `<来源>.sig`（单条与批量共用）。
+#[allow(clippy::too_many_arguments)]
+async fn record_verified_release_and_mirror(
+    store: &dyn Store,
+    artifact_store: &dyn ArtifactStore,
+    component: &str,
+    version: &str,
+    artifact_url: &str,
+    bytes: Vec<u8>,
+    package_sha256: &str,
+    platform: Option<&str>,
+    hub: Option<&PackageHubConfig>,
+) -> Result<ReleaseRecord, ReleaseFailure> {
+    let record = record_verified_release(
+        store,
+        artifact_store,
+        component,
+        version,
+        artifact_url,
+        bytes,
+        package_sha256,
+        platform,
+    )
+    .await?;
+    // 知识库包的签名旁文件（`<来源>.sig`）一并镜像：gwlinkd 会把制品与 `.sig` 一起取到网关。
+    if component == KNOWLEDGE_COMPONENT {
+        mirror_knowledge_signature(artifact_store, component, version, artifact_url, hub).await;
+    }
+    Ok(record)
+}
+
 /// 读取某组件某版本的「安装包」视图（把该组件全部发布记录归组成包后取该版本）。
 pub async fn load_release_package(
     store: &dyn Store,
@@ -661,15 +683,33 @@ async fn mirror_knowledge_signature(
     artifact_url: &str,
     hub: Option<&PackageHubConfig>,
 ) {
-    let signature_url = append_url_suffix(artifact_url, ".sig");
-    let bytes = match read_package_source_with_hub(hub, &signature_url).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            log::warn!(
-                "event=KnowledgeSignatureNotMirrored component={component} version={version} url={signature_url} err={err}"
-            );
-            return;
+    let signed_url = append_url_suffix(artifact_url, ".sig");
+    let mut candidates = vec![signed_url];
+    // 预签名 URL 的签名覆盖了路径：直接改路径为 `.sig` 会被对象存储 403。
+    // 制品桶匿名可读时，去掉 query/fragment 的同路径 `.sig` 才是可下载地址。
+    if let Some(base) = artifact_url.split(['?', '#']).next()
+        && base != artifact_url
+    {
+        candidates.push(format!("{base}.sig"));
+    }
+    let mut bytes = None;
+    let mut last_failure = None;
+    for candidate in &candidates {
+        match read_package_source_with_hub(hub, candidate).await {
+            Ok(found) => {
+                bytes = Some(found);
+                break;
+            }
+            Err(err) => last_failure = Some((candidate.as_str(), err)),
         }
+    }
+    let Some(bytes) = bytes else {
+        if let Some((url, err)) = last_failure {
+            log::warn!(
+                "event=KnowledgeSignatureNotMirrored component={component} version={version} url={url} err={err}"
+            );
+        }
+        return;
     };
     let filename = format!(
         "{}.sig",
@@ -945,6 +985,51 @@ mod tests {
             append_url_suffix("https://x/a.tar.gz?q=1#frag", ".sig"),
             "https://x/a.tar.gz.sig?q=1#frag"
         );
+    }
+
+    /// 预签名 URL 改路径会 403：取 `.sig` 必须回退到去 query 的匿名同路径。
+    #[tokio::test]
+    async fn knowledge_signature_falls_back_to_unsigned_sibling_for_presigned_url() {
+        use axum::{Router, extract::Query, http::StatusCode, routing::get};
+
+        let app = Router::new().route(
+            "/wist-knowledge-0.21.0-alpha.tar.gz.sig",
+            get(
+                |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                    if params.is_empty() {
+                        (StatusCode::OK, b"signature-bytes".to_vec())
+                    } else {
+                        (StatusCode::FORBIDDEN, b"invalid signature".to_vec())
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "wist-center-sig-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let store = crate::infra::LocalArtifactStore::new(dir.clone(), "https://127.0.0.1:3100");
+        let url = format!("http://{addr}/wist-knowledge-0.21.0-alpha.tar.gz?q-signature=expired");
+        mirror_knowledge_signature(&store, KNOWLEDGE_COMPONENT, "0.21.0-alpha", &url, None).await;
+
+        let stored = std::fs::read(
+            dir.join("wist-knowledge/0.21.0-alpha/wist-knowledge-0.21.0-alpha.tar.gz.sig"),
+        )
+        .expect("signature mirrored");
+        assert_eq!(stored, b"signature-bytes");
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 保留期解析：未配置/空值用默认；显式 `0` 或脏值一律不清理（宁可不删）。

@@ -1078,10 +1078,16 @@ pub(super) async fn build_groups(
 
     let internal_addr = state.config.internal_addr.clone();
     let internal_base = internal_base_url(state);
-    let internal_probes = match internal_addr.as_deref() {
+    // 未拆独立 internal listener 时，平台服务路由随开放面 listener 暴露：探活也跟着开放面地址走，
+    // 不要让「平台服务面」在页面上被误读成未启用。
+    let internal_probe_addr = internal_addr
+        .clone()
+        .or_else(|| state.config.open_addr.clone());
+    let internal_probes = match internal_probe_addr.as_deref() {
         Some(addr) => probe_internal_face(state, addr, checked_at_ms).await,
         None => Vec::new(),
     };
+    let internal_enabled = internal_addr.is_some() || open_enabled;
     let internal_doc = internal_openapi_document(internal_base.as_deref().unwrap_or(""));
 
     let open_base = state.config.open_public_url.clone();
@@ -1114,7 +1120,7 @@ pub(super) async fn build_groups(
             "label": "平台服务面",
             "description": "Atlas / ingest 等平台内部服务调用的接口（/api/v1/open/atlas/**）；默认随开放面 listener 暴露，配了 server.internal_addr 时独立内网 listener。",
             "prefix": "/api/v1/open/atlas",
-            "enabled": internal_addr.is_some(),
+            "enabled": internal_enabled,
             "listen_addr": internal_addr,
             "base_url": internal_base,
             "auth": {

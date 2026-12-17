@@ -371,10 +371,15 @@ async fn probe_tls(state: &ApiState, open_addr: &str, checked_at_ms: i64) -> Val
     };
 
     let started = Instant::now();
-    // 详情（不校验证书，只读叶证书）与有效性（系统信任链 + 主机名）互不依赖，并行发起。
+    // 详情（不校验证书，只读叶证书）与有效性（系统根 / 站点 CA + 主机名）互不依赖，并行发起。
     let (meta, verify) = tokio::join!(
         tls_certificate_metadata(&host, listener, PROBE_TIMEOUT),
-        verify_tls_handshake(&host, listener, PROBE_TIMEOUT),
+        verify_tls_handshake(
+            &host,
+            listener,
+            PROBE_TIMEOUT,
+            state.config.ca_cert.as_deref()
+        ),
     );
     let latency = started.elapsed().as_millis() as u64;
 
@@ -397,20 +402,25 @@ async fn probe_tls(state: &ApiState, open_addr: &str, checked_at_ms: i64) -> Val
                 ProbeOutcome {
                     status: "ok",
                     latency_ms: Some(latency),
-                    detail: format!("证书校验通过（系统信任链 / 主机名）；{}", cert_label(&meta)),
+                    detail: format!(
+                        "证书校验通过（系统根 / 站点 CA / 主机名）；{}",
+                        cert_label(&meta)
+                    ),
                 }
             }
         }
         (Ok(_), Err(meta_err)) => ProbeOutcome {
             status: "ok",
             latency_ms: Some(latency),
-            detail: format!("证书校验通过（系统信任链 / 主机名）；未能读取证书详情：{meta_err}"),
+            detail: format!(
+                "证书校验通过（系统根 / 站点 CA / 主机名）；未能读取证书详情：{meta_err}"
+            ),
         },
         (Err(verify_err), Ok(meta)) => ProbeOutcome {
             status: "unavailable",
             latency_ms: Some(latency),
             detail: format!(
-                "证书校验失败（若为内网 CA，请确认第三方是否信任）：{verify_err}；{}",
+                "证书校验失败（系统根与站点 CA 均不信任，或主机名不匹配）：{verify_err}；{}",
                 cert_label(&meta)
             ),
         },
@@ -448,21 +458,28 @@ fn listener_socket(addr: &str) -> Option<SocketAddr> {
     loopback_host_port(addr).parse().ok()
 }
 
-/// 一条**开启证书校验**的请求：系统信任链 + 主机名都要过。
+/// 一条**开启证书校验**的请求：系统根（或站点 CA）+ 主机名都要过。
 ///
 /// URL 里用对外主机名（SNI / Host），DNS 用 `resolve` 覆盖到 listener 的地址与端口——
 /// 这样证书按第三方看到的名字校验，连接却仍在本机完成。
+/// 站点证书通常由 Control Center CA 签发（内网 CA），它不在系统根里，
+/// 所以把配置的站点 CA 也加入信任锚，否则私有 CA 部署下永远误报 UnknownIssuer。
 async fn verify_tls_handshake(
     host: &str,
     listener: SocketAddr,
     timeout: Duration,
+    ca_cert_pem: Option<&str>,
 ) -> Result<u16, String> {
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .timeout(timeout)
-        .resolve(host, listener)
-        .build()
-        .map_err(|err| format!("client: {err}"))?;
+        .resolve(host, listener);
+    if let Some(pem) = ca_cert_pem
+        && let Ok(cert) = reqwest::Certificate::from_pem(pem.as_bytes())
+    {
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().map_err(|err| format!("client: {err}"))?;
     let url = format!(
         "https://{}:{}/api/v1/version",
         url_host(host),
@@ -623,7 +640,7 @@ fn days_label(timestamp: i64) -> String {
 
 /// 令牌形状上限：cred 签出来的是 `wcr_` + 64 个十六进制。
 const TOKEN_MAX_CHARS: usize = 200;
-/// 单次调用的超时：连续五条，页面最多等这么久。
+/// 单次调用的超时：连续七条，页面最多等这么久。
 const EXE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// 返回体只回前这么多字符：这是给人看的自检，不是数据通道。
 const EXE_BODY_LIMIT: usize = 4096;
@@ -706,7 +723,7 @@ pub async fn admin_open_api_exe(
     // 样机取库里第一台「客户绑定 + 上报过 IP」的 Agent；grants 与 dry_run 共用。
     let sample = sample_customer_host(&state).await;
 
-    let mut results = Vec::with_capacity(6);
+    let mut results = Vec::with_capacity(7);
 
     // 1) 带令牌：题面清单。这一关只验「令牌 + 角色」。
     results.push(
@@ -718,7 +735,7 @@ pub async fn admin_open_api_exe(
                 method: "GET",
                 url: format!("{base}/api/v1/open/capabilities"),
                 token: Some(token),
-                expect: 200,
+                expect: &[200],
                 body: None,
                 idempotency_key: None,
             },
@@ -736,7 +753,7 @@ pub async fn admin_open_api_exe(
                 method: "GET",
                 url: format!("{base}/api/v1/open/agents"),
                 token: Some(token),
-                expect: 200,
+                expect: &[200],
                 body: None,
                 idempotency_key: None,
             },
@@ -761,7 +778,7 @@ pub async fn admin_open_api_exe(
                         method: "GET",
                         url,
                         token: Some(token),
-                        expect: 200,
+                        expect: &[200],
                         body: None,
                         idempotency_key: None,
                     },
@@ -803,7 +820,7 @@ pub async fn admin_open_api_exe(
                     method: "POST",
                     url: format!("{base}/api/v1/open/investigations?dry_run=true"),
                     token: Some(token),
-                    expect: 202,
+                    expect: &[202],
                     body: Some(body),
                     idempotency_key: Some("self-check-dry-run"),
                 },
@@ -834,7 +851,7 @@ pub async fn admin_open_api_exe(
                 method: "GET",
                 url: format!("{base}/api/v1/open/investigations/{MISSING_COMMAND_ID}"),
                 token: Some(token),
-                expect: 404,
+                expect: &[404],
                 body: None,
                 idempotency_key: None,
             },
@@ -842,7 +859,26 @@ pub async fn admin_open_api_exe(
         .await,
     );
 
-    // 6) 基线：不带令牌 —— 401 才能证明鉴权闸在工作。
+    // 6) 带令牌：平台服务面 Atlas 快照读口 —— 200/404 都说明路由挂了且鉴权已通过
+    //    （404 只是这个自检 kind 还没人写过，不算故障）。
+    results.push(
+        run_exe(
+            &client,
+            ExeCall {
+                id: "atlas_snapshot",
+                label: "Atlas 快照读口（自检 kind）",
+                method: "GET",
+                url: format!("{base}/api/v1/open/atlas/snapshots/self-check?tenant=self-check"),
+                token: Some(token),
+                expect: &[200, 404],
+                body: None,
+                idempotency_key: None,
+            },
+        )
+        .await,
+    );
+
+    // 7) 基线：不带令牌 —— 401 才能证明鉴权闸在工作。
     results.push(
         run_exe(
             &client,
@@ -852,7 +888,7 @@ pub async fn admin_open_api_exe(
                 method: "GET",
                 url: format!("{base}/api/v1/open/capabilities"),
                 token: None,
-                expect: 401,
+                expect: &[401],
                 body: None,
                 idempotency_key: None,
             },
@@ -879,7 +915,8 @@ struct ExeCall<'a> {
     method: &'static str,
     url: String,
     token: Option<&'a str>,
-    expect: u16,
+    /// 任一状态码都在预期内（如 Atlas 读口 200/404 都算正常）。
+    expect: &'static [u16],
     body: Option<Value>,
     idempotency_key: Option<&'a str>,
 }
@@ -908,6 +945,16 @@ async fn run_exe(client: &reqwest::Client, call: ExeCall<'_>) -> Value {
         idempotency_key,
     } = call;
     let started = Instant::now();
+    let expect_value = if expect.len() == 1 {
+        json!(expect[0])
+    } else {
+        json!(expect)
+    };
+    let expect_text = expect
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(" / ");
     let mut request = if method.eq_ignore_ascii_case("POST") {
         client.post(&url)
     } else {
@@ -927,20 +974,20 @@ async fn run_exe(client: &reqwest::Client, call: ExeCall<'_>) -> Value {
             let status = response.status().as_u16();
             let raw = response.text().await.unwrap_or_default();
             let latency = started.elapsed().as_millis() as u64;
-            let ok = status == expect;
+            let ok = expect.contains(&status);
             json!({
                 "id": id,
                 "label": label,
                 "method": method,
                 "path": path_of(&url),
-                "expect": expect,
+                "expect": expect_value,
                 "http_status": status,
                 "ok": ok,
                 "latency_ms": latency,
                 "detail": if ok {
                     format!("{method} {} → {status}（符合预期）", path_of(&url))
                 } else {
-                    format!("{method} {} → {status}（预期 {expect}）", path_of(&url))
+                    format!("{method} {} → {status}（预期 {expect_text}）", path_of(&url))
                 },
                 "body": body_view(&raw),
             })
@@ -952,7 +999,7 @@ async fn run_exe(client: &reqwest::Client, call: ExeCall<'_>) -> Value {
                 "label": label,
                 "method": method,
                 "path": path_of(&url),
-                "expect": expect,
+                "expect": expect_value,
                 "http_status": Value::Null,
                 "ok": false,
                 "latency_ms": latency,
@@ -1797,7 +1844,8 @@ mod tests {
         assert!(!meta.subject.is_empty(), "{meta:?}");
         assert!(meta.not_after_ts > chrono::Utc::now().timestamp());
 
-        let verify = verify_tls_handshake("open.example.com", addr, Duration::from_secs(2)).await;
+        let verify =
+            verify_tls_handshake("open.example.com", addr, Duration::from_secs(2), None).await;
         assert!(verify.is_err(), "self-signed must not verify: {verify:?}");
 
         let _ = server.await;
