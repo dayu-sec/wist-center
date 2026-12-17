@@ -68,6 +68,9 @@ pub async fn admin_open_api(
         Some(addr) => probe_open_face(&state, addr, checked_at_ms).await,
         None => Vec::new(),
     };
+    let groups =
+        super::interface_specs::build_groups(&state, checked_at_ms, interfaces.clone(), enabled)
+            .await;
 
     Json(json!({
         "enabled": enabled,
@@ -78,6 +81,7 @@ pub async fn admin_open_api(
         "checked_at_ms": checked_at_ms,
         "interfaces": interfaces,
         "openapi": openapi_document(state.config.open_public_url.as_deref()),
+        "groups": groups,
     }))
     .into_response()
 }
@@ -277,7 +281,7 @@ fn probe_entry(spec: &ProbeSpec, url: String, outcome: ProbeOutcome, checked_at_
 
 /// 探活走本机回环：`0.0.0.0:3104` / `[::]:3104` → `127.0.0.1:3104`；
 /// 已经绑具体地址的保持原样（可能是 unix socket 之外的 host name）。
-fn loopback_host_port(addr: &str) -> String {
+pub(super) fn loopback_host_port(addr: &str) -> String {
     if let Some(port) = addr.strip_prefix("0.0.0.0:") {
         return format!("127.0.0.1:{port}");
     }

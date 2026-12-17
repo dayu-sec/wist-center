@@ -180,6 +180,7 @@ impl From<StoreError> for ReleaseWpInsIdError {
 }
 
 /// 网关重新上线时对「已释放车道」的处理结果。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum AllocateWpInsIdOutcome {
     /// 不是已释放状态，无需处理。

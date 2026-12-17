@@ -58,6 +58,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:3100";
 const DEFAULT_STORE_PATH: &str = "state/warp-insight-center-store.json";
 const ENV_LISTEN: &str = "WARP_INSIGHT_CENTER_LISTEN";
 const ENV_ADMIN_ADDR: &str = "WARP_INSIGHT_CENTER_ADMIN_ADDR";
+const ENV_INTERNAL_ADDR: &str = "WARP_INSIGHT_CENTER_INTERNAL_ADDR";
 const ENV_OPEN_ADDR: &str = "WARP_INSIGHT_CENTER_OPEN_ADDR";
 const ENV_OPEN_PUBLIC_URL: &str = "WARP_INSIGHT_CENTER_OPEN_PUBLIC_URL";
 const ENV_STORE_PATH: &str = "WARP_INSIGHT_CENTER_STORE_PATH";
@@ -125,6 +126,9 @@ pub struct CenterConfig {
     /// 管理面监听地址（**内网**）：只挂 `/api/v1/admin/**` + `/api/v1/version`，不校客户端证书。
     /// 缺省（`None`）= 不拆监听器（两者共用 `listen_addr`），保留旧行为。
     pub admin_addr: Option<String>,
+    /// 平台服务面监听地址（**内网**）：只挂 `/api/v1/open/atlas/**` + `/api/v1/version`，
+    /// 面向 Atlas / ingest 等平台内部服务。缺省（`None`）= 不启动该面。
+    pub internal_addr: Option<String>,
     /// 开放面监听地址（**公网**）：第三方调查 API，只挂 `/api/v1/open/**` + `/api/v1/version`。
     /// `None` = 不启动开放面（默认）；配了要求 `[credentials]` 已启用。
     pub open_addr: Option<String>,
@@ -516,6 +520,7 @@ struct RawCenterConfig {
 struct RawServerConfig {
     listen_addr: Option<String>,
     admin_addr: Option<String>,
+    internal_addr: Option<String>,
     open_addr: Option<String>,
     open_public_url: Option<String>,
     public_url: Option<String>,
@@ -837,6 +842,7 @@ impl CenterConfig {
                 .listen_addr
                 .unwrap_or_else(|| DEFAULT_LISTEN.to_string()),
             admin_addr: normalize_optional(serve.admin_addr),
+            internal_addr: normalize_optional(serve.internal_addr),
             open_addr: normalize_optional(serve.open_addr),
             open_public_url: normalize_optional(serve.open_public_url).map(trim_trailing_slash),
             server_cert_path,
@@ -916,6 +922,33 @@ impl CenterConfig {
                 ));
             }
         };
+        // 平台服务面：独立内网 listener（不得与网关面 / 管理面 / 开放面同端口）。
+        if let Some(internal) = self.internal_addr.as_deref() {
+            require_non_empty("server.internal_addr", internal)?;
+            if internal.trim() == self.listen_addr.trim() {
+                return Err(config_validation(
+                    "server.internal_addr must differ from server.listen_addr",
+                ));
+            }
+            if self
+                .admin_addr
+                .as_deref()
+                .is_some_and(|admin| admin.trim() == internal.trim())
+            {
+                return Err(config_validation(
+                    "server.internal_addr must differ from server.admin_addr",
+                ));
+            }
+            if self
+                .open_addr
+                .as_deref()
+                .is_some_and(|open| open.trim() == internal.trim())
+            {
+                return Err(config_validation(
+                    "server.internal_addr must differ from server.open_addr",
+                ));
+            }
+        }
         // 开放面：独立 listener（不得与网关面 / 管理面同端口），且必须有身份来源。
         if let Some(open) = self.open_addr.as_deref() {
             require_non_empty("server.open_addr", open)?;
@@ -1175,6 +1208,7 @@ fn expand_raw_env(raw: &mut RawCenterConfig, env: &EnvDict) -> Result<(), Config
     for value in [
         &mut raw.server.listen_addr,
         &mut raw.server.admin_addr,
+        &mut raw.server.internal_addr,
         &mut raw.server.public_url,
         &mut raw.server.protocol_version,
         &mut raw.server.admin_token,
@@ -1232,6 +1266,7 @@ fn apply_env_overrides(raw: &mut RawCenterConfig) {
     // 标量：env 有值（非空白）才覆盖；env 置空视为"没给"，保留文件值。
     override_scalar(&mut raw.server.listen_addr, ENV_LISTEN);
     override_scalar(&mut raw.server.admin_addr, ENV_ADMIN_ADDR);
+    override_scalar(&mut raw.server.internal_addr, ENV_INTERNAL_ADDR);
     override_scalar(&mut raw.server.open_addr, ENV_OPEN_ADDR);
     override_scalar(&mut raw.server.open_public_url, ENV_OPEN_PUBLIC_URL);
     override_scalar(&mut raw.server.public_url, ENV_PUBLIC_URL);
@@ -2402,6 +2437,47 @@ known_roles = ["admin"]
         );
         let err = CenterConfig::load_from_path(&missing_role).expect_err("missing role");
         assert!(format!("{err}").contains("api"), "{err}");
+    }
+
+    /// 平台服务面：独立内网 listener，不得与网关面 / 管理面 / 开放面同端口。
+    #[test]
+    fn internal_addr_must_be_isolated() {
+        let _guard = env_guard();
+        let same_as_listen = write_temp_config(
+            "[server]\nlisten_addr = \"127.0.0.1:3100\"\ninternal_addr = \"127.0.0.1:3100\"\n",
+        );
+        let err = CenterConfig::load_from_path(&same_as_listen).expect_err("same as listen");
+        assert!(
+            format!("{err}").contains("server.internal_addr must differ from server.listen_addr"),
+            "{err}"
+        );
+
+        let same_as_admin = write_temp_config(
+            "[server]\nlisten_addr = \"127.0.0.1:3100\"\nadmin_addr = \"127.0.0.1:3102\"\ninternal_addr = \"127.0.0.1:3102\"\n",
+        );
+        let err = CenterConfig::load_from_path(&same_as_admin).expect_err("same as admin");
+        assert!(
+            format!("{err}").contains("server.internal_addr must differ from server.admin_addr"),
+            "{err}"
+        );
+
+        let same_as_open = write_temp_config(
+            r#"
+[server]
+listen_addr = "127.0.0.1:3100"
+internal_addr = "127.0.0.1:3104"
+open_addr = "127.0.0.1:3104"
+
+[credentials]
+enabled = true
+known_roles = ["api"]
+"#,
+        );
+        let err = CenterConfig::load_from_path(&same_as_open).expect_err("same as open");
+        assert!(
+            format!("{err}").contains("server.internal_addr must differ from server.open_addr"),
+            "{err}"
+        );
     }
 
     #[test]

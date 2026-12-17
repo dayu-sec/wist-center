@@ -280,6 +280,8 @@ be reused. Approval needs an active wparse-proxy as well — if the queue is unr
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `WARP_INSIGHT_CENTER_LISTEN` | `127.0.0.1:3100` | HTTP listen address. |
+| `WARP_INSIGHT_CENTER_ADMIN_ADDR` | *(unset)* | Admin-face listener (`/api/v1/admin/**`); unset keeps the legacy single-listener behavior. |
+| `WARP_INSIGHT_CENTER_INTERNAL_ADDR` | *(unset)* | Platform-service listener (`/api/v1/open/atlas/**`); unset does not start the internal face. |
 | `WARP_INSIGHT_CENTER_PUBLIC_URL` | `https://center.warpinsight.example` | Externally reachable base URL, used to build the gateway init URL. Must fall inside the control-center certificate SANs. Overrides the site layer. |
 | `WARP_INSIGHT_CENTER_HMAC_SECRET` | dev placeholder | HMAC-SHA256 key used to derive RegistTokens. **Must be set in production.** Rotating it does not invalidate existing credentials, since only the derived hashes are stored. |
 | `WARP_INSIGHT_CENTER_DATABASE_URL` | *(unset)* | PostgreSQL DSN. Unset or empty → JSON file store. |
@@ -326,6 +328,7 @@ Authenticated by the gateway's own credential:
 | `POST` | `/api/v1/gateway/agents/status` | client certificate (mTLS) |
 | `POST` | `/api/v1/gateway/credentials:renew` | client certificate (mTLS); the old certificate is invalidated on success |
 | `POST` | `/api/v1/gateway/credentials/verify` | client certificate (mTLS) |
+| `GET` | `/api/v1/gateway/atlas/snapshots/:kind?gateway_id=<id>` | client certificate (mTLS); tenant comes from the gateway's customer binding |
 
 ### Admin-facing
 
@@ -370,6 +373,16 @@ All require the admin Bearer token:
 | `GET` | `/api/v1/admin/rollout-plans/:plan_id` |
 | `DELETE` | `/api/v1/admin/rollout-plans/:plan_id`（只删终结态；物理删除不可恢复） |
 | `POST` | `/api/v1/admin/rollout-plans/:plan_id/archive` |
+| `GET` | `/api/v1/interfaces/openapi.json` / `/api/v1/interfaces/llms.txt` |
+| `GET` | `/api/v1/admin/interfaces/gateway/openapi.json` / `gateway/llms.txt` |
+| `GET` | `/api/v1/admin/interfaces/internal/openapi.json` / `internal/llms.txt` |
+
+> `GET /api/v1/interfaces/openapi.json` (OpenAPI 3.1 JSON) and `GET /api/v1/interfaces/llms.txt`
+> (compact Markdown) are public, unauthenticated AI-readable overviews covering all faces
+> (gateway / internal / open); each path in the JSON uses path-level `servers` to carry its face
+> base URL. The `GET /api/v1/admin/interfaces/**`
+> groups expose per-face OpenAPI 3.1 specs plus compact `llms.txt` documents; they live only on
+> the admin listener (`/api/v1/admin/**`) and require the admin bearer token.
 
 > Remote package ingestion runs through the generic `jobs` queue (`infra::jobs`,
 > `kind = release-download`). A submit writes one job row and returns a job id; the worker
@@ -387,6 +400,23 @@ All require the admin Bearer token:
 > and requires an `Idempotency-Key` header. The current implementation enables two kinds
 > (`gateway.diagnose`, `gateway.restart-process`); other kinds return `command_kind_not_allowed`.
 > Contract: `wist-design/doc/design/center/center-open-api.md` §6.
+
+> Atlas push snapshots (`PUT|GET /api/v1/open/atlas/snapshots/:kind?tenant=<cust_id>`): the body
+> is opaque bytes chosen by Atlas's push service; Center stores it under
+> `<artifact_dir>/atlas-snapshots/<tenant>/<kind>.snapshot` with a `.meta.json` sidecar, is
+> idempotent by `sha256`, and `GET` answers with `ETag` (`If-None-Match` → `304`). Accepted
+> credentials: `admin` or `api` role (and the break-glass admin token).
+
+### Platform-facing (internal)
+
+Mounted on a **separate listener** (`server.internal_addr`), never on the gateway, admin, or open
+face, and never on the single-listener (combined) face. Configured via `server.internal_addr` or
+`WARP_INSIGHT_CENTER_INTERNAL_ADDR`. First-phase authentication reuses the admin / api bearer
+credentials.
+
+| Method | Path | Credential |
+| --- | --- | --- |
+| `PUT` / `GET` | `/api/v1/open/atlas/snapshots/:kind?tenant=<cust_id>` | admin or api bearer (Atlas push snapshots) |
 
 ### Open-facing (third-party)
 
@@ -428,12 +458,13 @@ Contract: `wist-design/doc/design/center/open-investigation-api.md`.
 
 ### Unauthenticated
 
-These two check no credential:
+These check no credential:
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `/api/v1/gateway/initialization-status` | Reports whether an instance is initialized, keyed only by `instance_id`. |
 | `GET` | `/api/v1/releases/artifact/:component/:version/:filename` | Serves files directly from `WARP_INSIGHT_CENTER_ARTIFACT_DIR`. |
+| `GET` | `/api/v1/interfaces/openapi.json` / `/api/v1/interfaces/llms.txt` | Public AI-readable OpenAPI 3.1 JSON / Markdown overview of every API face (gateway / internal / open). |
 
 `OPTIONS /api/v1/gateway/link-upstream` is also open, as CORS preflight.
 

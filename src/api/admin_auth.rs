@@ -19,9 +19,57 @@ use axum::{
 
 use wist_auth::credential::CredentialError;
 
+use crate::config::OPEN_API_ROLES;
+
 use super::{ApiState, codes, error::ApiError, rate_limit};
 
 const ADMIN_AUTH_SCOPE: &str = "admin";
+const ATLAS_DATA_AUTH_SCOPE: &str = "atlas_data";
+
+struct BearerPolicy {
+    scope: &'static str,
+    event: &'static str,
+    allow_api_roles: bool,
+    missing_code: &'static str,
+    invalid_code: &'static str,
+    forbidden_code: &'static str,
+    missing_message: &'static str,
+    forbidden_message: &'static str,
+    invalid_message: &'static str,
+    expired_message: &'static str,
+    revoked_message: &'static str,
+    unknown_message: &'static str,
+}
+
+const ADMIN_POLICY: BearerPolicy = BearerPolicy {
+    scope: ADMIN_AUTH_SCOPE,
+    event: "AdminAuth",
+    allow_api_roles: false,
+    missing_code: codes::MISSING_ADMIN_BEARER_TOKEN,
+    invalid_code: codes::INVALID_ADMIN_BEARER_TOKEN,
+    forbidden_code: codes::ADMIN_ROLE_REQUIRED,
+    missing_message: "missing admin bearer token",
+    forbidden_message: "credential is valid but does not grant admin access",
+    invalid_message: "invalid admin bearer token",
+    expired_message: "admin credential expired; request a new one",
+    revoked_message: "admin credential was revoked",
+    unknown_message: "admin credential is not registered",
+};
+
+const ATLAS_DATA_POLICY: BearerPolicy = BearerPolicy {
+    scope: ATLAS_DATA_AUTH_SCOPE,
+    event: "AtlasDataAuth",
+    allow_api_roles: true,
+    missing_code: codes::MISSING_ATLAS_DATA_BEARER_TOKEN,
+    invalid_code: codes::INVALID_ATLAS_DATA_BEARER_TOKEN,
+    forbidden_code: codes::ATLAS_DATA_ROLE_REQUIRED,
+    missing_message: "missing bearer token",
+    forbidden_message: "credential is valid but lacks an accepted role (admin/api)",
+    invalid_message: "invalid bearer token",
+    expired_message: "credential expired; request a new one",
+    revoked_message: "credential was revoked",
+    unknown_message: "credential is not registered",
+};
 
 // axum `Response` 作为 Err 载荷是刻意设计：调用方直接 `if let Err(response) = ... { return response; }`。
 #[allow(clippy::result_large_err)]
@@ -30,7 +78,27 @@ pub(super) fn require_admin_bearer(
     headers: &HeaderMap,
     client_key: &str,
 ) -> Result<(), Response> {
-    if let Some(response) = rate_limit::check_rate_limit(state, client_key, ADMIN_AUTH_SCOPE) {
+    require_privileged_bearer(state, headers, client_key, &ADMIN_POLICY)
+}
+
+/// Atlas 数据快照端点：接受管理面凭据（admin）或开放面凭据（api）。
+#[allow(clippy::result_large_err)]
+pub(super) fn require_atlas_data_bearer(
+    state: &ApiState,
+    headers: &HeaderMap,
+    client_key: &str,
+) -> Result<(), Response> {
+    require_privileged_bearer(state, headers, client_key, &ATLAS_DATA_POLICY)
+}
+
+#[allow(clippy::result_large_err)]
+fn require_privileged_bearer(
+    state: &ApiState,
+    headers: &HeaderMap,
+    client_key: &str,
+    policy: &BearerPolicy,
+) -> Result<(), Response> {
+    if let Some(response) = rate_limit::check_rate_limit(state, client_key, policy.scope) {
         return Err(response);
     }
 
@@ -45,15 +113,15 @@ pub(super) fn require_admin_bearer(
     let Some(token) = wist_auth::bearer_token(headers) else {
         // 缺 token 属未认证请求，不计入暴力尝试（否则无 token 的轮询会锁死客户端）。
         log::warn!(
-            "event=AdminAuthMissingBearer scope={} client={client_key}",
-            ADMIN_AUTH_SCOPE
+            "event={}MissingBearer scope={} client={client_key}",
+            policy.event,
+            policy.scope
         );
-        return Err(ApiError::unauthorized(
-            codes::MISSING_ADMIN_BEARER_TOKEN,
-            "missing admin bearer token",
-        )
-        .with_no_store()
-        .into_response());
+        return Err(
+            ApiError::unauthorized(policy.missing_code, policy.missing_message)
+                .with_no_store()
+                .into_response(),
+        );
     };
 
     // ── 1) 程序访问凭据（wist-cred 签发）─────────────────────────────────────
@@ -62,25 +130,33 @@ pub(super) fn require_admin_bearer(
     if let Some(verifier) = verifier {
         match verifier.peer().verify(token) {
             Ok(credential) => {
-                if !state.config.credentials.grants_admin(&credential.roles) {
+                let role_ok = state.config.credentials.grants_admin(&credential.roles)
+                    || (policy.allow_api_roles
+                        && credential
+                            .roles
+                            .iter()
+                            .any(|role| OPEN_API_ROLES.contains(&role.as_str())));
+                if !role_ok {
                     // 认证通过、授权不足：这是 403，不记暴力尝试（token 本身是对的）。
                     log::warn!(
-                        "event=AdminAuthForbidden source=credential subject={} credential_id={} roles={:?} required={:?}",
+                        "event={}Forbidden source=credential subject={} credential_id={} roles={:?} required={:?}",
+                        policy.event,
                         credential.subject,
                         credential.credential_id,
                         credential.roles,
                         state.config.credentials.admin_roles,
                     );
                     return Err(ApiError::forbidden(
-                        codes::ADMIN_ROLE_REQUIRED,
-                        "credential is valid but does not grant admin access",
+                        policy.forbidden_code,
+                        policy.forbidden_message,
                     )
                     .with_no_store()
                     .into_response());
                 }
-                rate_limit::clear_auth_failures(state, client_key, ADMIN_AUTH_SCOPE);
+                rate_limit::clear_auth_failures(state, client_key, policy.scope);
                 log::info!(
-                    "event=AdminAuthGranted source=credential subject={} credential_id={} roles={:?} client={client_key}",
+                    "event={}Granted source=credential subject={} credential_id={} roles={:?} client={client_key}",
+                    policy.event,
                     credential.subject,
                     credential.credential_id,
                     credential.roles,
@@ -103,11 +179,12 @@ pub(super) fn require_admin_bearer(
     if let Some(expected_hash) = break_glass_hash
         && wist_auth::token_matches(token, expected_hash)
     {
-        rate_limit::clear_auth_failures(state, client_key, ADMIN_AUTH_SCOPE);
+        rate_limit::clear_auth_failures(state, client_key, policy.scope);
         // 这条路径是应急用的：出现就说明有人在绕过凭据服务，留痕但不要刷屏。
         log::warn!(
-            "event=AdminAuthGranted source=break_glass client={client_key} \
-             hint=prefer-credential-tokens"
+            "event={}Granted source=break_glass client={client_key} \
+             hint=prefer-credential-tokens",
+            policy.event
         );
         return Ok(());
     }
@@ -118,7 +195,7 @@ pub(super) fn require_admin_bearer(
         Some(CredentialError::Expired) => {
             return Err(ApiError::unauthorized(
                 codes::ADMIN_CREDENTIAL_EXPIRED,
-                "admin credential expired; request a new one",
+                policy.expired_message,
             )
             .with_no_store()
             .into_response());
@@ -126,16 +203,16 @@ pub(super) fn require_admin_bearer(
         Some(CredentialError::Revoked) => {
             return Err(ApiError::unauthorized(
                 codes::ADMIN_CREDENTIAL_REVOKED,
-                "admin credential was revoked",
+                policy.revoked_message,
             )
             .with_no_store()
             .into_response());
         }
         Some(CredentialError::Unknown) => {
-            rate_limit::record_auth_failure(state, client_key, ADMIN_AUTH_SCOPE);
+            rate_limit::record_auth_failure(state, client_key, policy.scope);
             return Err(ApiError::unauthorized(
                 codes::ADMIN_CREDENTIAL_UNKNOWN,
-                "admin credential is not registered",
+                policy.unknown_message,
             )
             .with_no_store()
             .into_response());
@@ -145,13 +222,12 @@ pub(super) fn require_admin_bearer(
     }
 
     // 计入暴力尝试（`record_auth_failure` 会记 `event=AuthFailure` / `event=AuthBlocked`）。
-    rate_limit::record_auth_failure(state, client_key, ADMIN_AUTH_SCOPE);
-    Err(ApiError::unauthorized(
-        codes::INVALID_ADMIN_BEARER_TOKEN,
-        "invalid admin bearer token",
+    rate_limit::record_auth_failure(state, client_key, policy.scope);
+    Err(
+        ApiError::unauthorized(policy.invalid_code, policy.invalid_message)
+            .with_no_store()
+            .into_response(),
     )
-    .with_no_store()
-    .into_response())
 }
 
 #[cfg(test)]
@@ -275,6 +351,7 @@ mod tests {
                 evidence: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
+                internal_addr: None,
                 open_addr: None,
                 open_public_url: None,
                 store_path: dir.join("unused.json"),
@@ -318,6 +395,111 @@ mod tests {
             jobs,
             credentials: credentials.map(CredentialVerifier::new),
         }
+    }
+
+    async fn get_path(state: ApiState, path: &str, bearer: Option<&str>) -> (StatusCode, String) {
+        let mut builder = Request::builder().method("GET").uri(path);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = router_for(state)
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    #[tokio::test]
+    async fn interface_docs_live_on_admin_face_and_require_admin_token() {
+        let token = "adm_interface_docs";
+        for path in [
+            "/api/v1/admin/interfaces/gateway/openapi.json",
+            "/api/v1/admin/interfaces/gateway/llms.txt",
+            "/api/v1/admin/interfaces/internal/openapi.json",
+            "/api/v1/admin/interfaces/internal/llms.txt",
+        ] {
+            let (status, body) = get_path(state(None, Some(token)), path, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+            assert!(
+                body.contains(codes::MISSING_ADMIN_BEARER_TOKEN),
+                "{path}: {body}"
+            );
+        }
+
+        let (status, body) = get_path(
+            state(None, Some(token)),
+            "/api/v1/admin/interfaces/gateway/llms.txt",
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("### GET /api/v1/gateway/commands"), "{body}");
+
+        let (status, body) = get_path(
+            state(None, Some(token)),
+            "/api/v1/admin/interfaces/internal/openapi.json",
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(
+            value["paths"]
+                .get("/api/v1/open/atlas/snapshots/{kind}")
+                .is_some(),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_interface_openapi_needs_no_token() {
+        let (status, body) = get_path(
+            state(None, Some("adm_token")),
+            "/api/v1/interfaces/openapi.json",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(value["openapi"], "3.1.0");
+        for path in [
+            "/api/v1/gateway/commands",
+            "/api/v1/open/atlas/snapshots/{kind}",
+            "/api/v1/open/investigations",
+        ] {
+            assert!(value["paths"].get(path).is_some(), "missing {path}");
+        }
+        assert!(
+            value["components"]["schemas"]
+                .get("OpenAgentsListResponse")
+                .is_some(),
+            "open schemas should be merged"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_interface_llms_needs_no_token() {
+        let (status, body) = get_path(
+            state(None, Some("adm_token")),
+            "/api/v1/interfaces/llms.txt",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("### GET /api/v1/gateway/commands"), "{body}");
+        assert!(
+            body.contains("### PUT /api/v1/open/atlas/snapshots/{kind}"),
+            "{body}"
+        );
+        assert!(
+            body.contains("### POST /api/v1/open/investigations"),
+            "{body}"
+        );
     }
 
     async fn get_admin(state: ApiState, bearer: Option<&str>) -> (StatusCode, serde_json::Value) {

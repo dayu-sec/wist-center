@@ -787,14 +787,14 @@ pub async fn admin_set_gateway_quarantined(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if let Some(reason) = reason {
-        if reason.chars().count() > QUARANTINE_REASON_MAX_CHARS {
-            return super::error::ApiError::bad_request(
-                super::codes::INVALID_REQUEST_BODY,
-                format!("reason must be at most {QUARANTINE_REASON_MAX_CHARS} characters"),
-            )
-            .into_response();
-        }
+    if let Some(reason) = reason
+        && reason.chars().count() > QUARANTINE_REASON_MAX_CHARS
+    {
+        return super::error::ApiError::bad_request(
+            super::codes::INVALID_REQUEST_BODY,
+            format!("reason must be at most {QUARANTINE_REASON_MAX_CHARS} characters"),
+        )
+        .into_response();
     }
     let stored = match state.store.get_gateway(&gateway_id).await {
         Ok(Some(stored)) => stored,
@@ -3621,6 +3621,7 @@ mod tests {
                 evidence: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
+                internal_addr: None,
                 open_addr: None,
                 open_public_url: None,
                 store_path: std::env::temp_dir().join("unused.json"),
@@ -6836,6 +6837,7 @@ mod tests {
                 evidence: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
+                internal_addr: None,
                 open_addr: None,
                 open_public_url: None,
                 store_path: std::env::temp_dir().join(format!("wic-never-{nanos}.json")),
@@ -7063,6 +7065,7 @@ mod tests {
                 evidence: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
+                internal_addr: None,
                 open_addr: None,
                 open_public_url: None,
                 store_path: std::env::temp_dir().join("unused.json"),
@@ -7395,6 +7398,7 @@ mod tests {
                 evidence: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
+                internal_addr: None,
                 open_addr: None,
                 open_public_url: None,
                 store_path: std::env::temp_dir().join(format!("wic-create-tb-{nanos}.json")),
@@ -8770,10 +8774,12 @@ mod tests {
             assets[0]["artifact_url"],
             "https://cos.example/wist-agentd.zip?sig=1"
         );
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].get("version").map(String::as_str), Some("v0.9.0"));
-        assert_eq!(seen[0].get("target").map(String::as_str), Some("ali-hk"));
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].get("version").map(String::as_str), Some("v0.9.0"));
+            assert_eq!(seen[0].get("target").map(String::as_str), Some("ali-hk"));
+        }
 
         let (status, body) = post_json(
             &app,

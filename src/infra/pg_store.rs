@@ -26,7 +26,7 @@ pub struct PgStore {
 
 /// 绑定事务里用来串行化 `wp_ins_id` 分配的 advisory lock 键（字面量 `WPINSID`）。
 /// 只影响并发 bind（低频管理操作），不影响 30s 一次的状态心跳写入。
-const WP_INS_ID_ADVISORY_LOCK: i64 = 0x5750_494E_5349_44;
+const WP_INS_ID_ADVISORY_LOCK: i64 = 0x0057_5049_4E53_4944;
 
 impl PgStore {
     pub async fn connect(database_url: &str) -> Result<Self, StoreError> {

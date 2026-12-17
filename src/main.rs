@@ -170,6 +170,47 @@ async fn run_main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     }
 
+    // 平台服务面 listener（**内网**）：只有配了 `[server].internal_addr` 才拆。
+    // 面向 Atlas 等平台内部服务；独立端口 + 独立白名单，不校客户端证书（第一阶段走 bearer）。
+    if let Some(internal_addr) = config.internal_addr.clone() {
+        let internal_app = wist_center::api::internal_router(
+            config.clone(),
+            store.clone(),
+            gateway_ca.clone(),
+            proxy.clone(),
+            credentials.clone(),
+        );
+        match server_tls.clone() {
+            Some((cert_path, key_path)) => {
+                let tls_config = wist_center::infra::load_server_only_config(&cert_path, &key_path)
+                    .map_err(|err| -> Box<dyn Error + Send + Sync> { err.into() })?;
+                let listener = TcpListener::bind(&internal_addr).await?;
+                log::info!("wist-center internal API listening on https://{internal_addr}");
+                tokio::spawn(async move {
+                    if let Err(err) = serve_tls(listener, internal_app, tls_config).await {
+                        log::error!("internal listener stopped: {err}");
+                    }
+                });
+            }
+            None => {
+                let listener = TcpListener::bind(&internal_addr).await?;
+                log::warn!(
+                    "wist-center internal API listening on http://{internal_addr} (server TLS is not configured)"
+                );
+                tokio::spawn(async move {
+                    if let Err(err) = axum::serve(
+                        listener,
+                        internal_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    {
+                        log::error!("internal listener stopped: {err}");
+                    }
+                });
+            }
+        }
+    }
+
     // 开放面 listener（**公网**）：第三方调查 API。
     // 身份只来自 wis-cred 的 Bearer token（外部系统没有、也不应该拿网关客户端证书），
     // 所以用 server-only TLS（不校客户端证书），与 wparse-proxy 同一口径。

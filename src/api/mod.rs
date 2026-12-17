@@ -22,6 +22,8 @@ mod admin_auth;
 mod admin_ops;
 /// 中心下发调查：发起 / 任务状态 / 报告正文（`gateway.agent-investigate`）。
 mod agent_investigations;
+/// Atlas 推送数据快照：内网接收、落文件、读回。
+mod atlas_data;
 /// 稳定错误码词表（`{ "error": { "code": … } }` 里 `code` 的唯一来源）。
 pub mod codes;
 mod commands;
@@ -30,6 +32,7 @@ pub use error::{ApiError, ProtocolError, ProtocolErrorEnvelope, Severity};
 mod extract;
 mod gateway_ops;
 mod install;
+mod interface_specs;
 /// 开放面探活 + OpenAPI 文档（管理面「接口可用性」页的数据源）。
 mod open_api_admin;
 /// 开放面鉴权：wist-cred Bearer token + `api` 角色 + 对象级授权。
@@ -94,6 +97,7 @@ use admin_ops::{
     admin_set_upgrade_plan_archived, admin_show_gateway_status, admin_view_gateway_list,
     admin_view_upgrade_plan,
 };
+use atlas_data::{get_atlas_snapshot, get_gateway_atlas_snapshot, put_atlas_snapshot};
 use gateway_ops::{
     download_release_artifact, get_gateway_initial_config, get_gateway_upgrade_plan,
     options_gateway_initial_config, query_gateway_initialization_status, register_gateway,
@@ -302,14 +306,18 @@ fn state_of(
 pub enum ListenerScope {
     /// 公网：`/api/v1/gateway/**` + `/api/v1/releases/artifact/**` + `/api/v1/version`。
     Gateway,
-    /// 内网：`/api/v1/admin/**` + `/api/v1/version`。
+    /// 内网：`/api/v1/admin/**` + `/api/v1/interfaces/**`（公开 AI 文档）+ `/api/v1/version`。
     Admin,
+    /// 内网（平台服务）：平台服务路由（`/api/v1/open/atlas/**`）+ `/api/v1/version`。
+    /// 面向 Atlas / ingest 等平台内部服务，与管理面分开端口与白名单；
+    /// 与开放面共用 `/api/v1/open` 前缀，但只放平台服务路由（不放第三方调查路由）。
+    Internal,
     /// 公网（第三方）：`/api/v1/open/**` + `/api/v1/version`。
     Open,
-    /// 未拆面的单 listener（旧行为）：网关面 + 管理面，**刻意不含开放面**。
+    /// 未拆面的单 listener（旧行为）：网关面 + 管理面，**刻意不含平台服务面 / 开放面**。
     ///
     /// 第三方入口必须独立 listener（独立端口 / 独立白名单 / 独立 TLS 证书），
-    /// 不能因为“没拆面”就跟着主 listener 一起暴露。
+    /// 平台服务面同样只在显式配置 `server.internal_addr` 时单独起。
     Combined,
 }
 
@@ -329,8 +337,21 @@ impl ListenerScope {
                     // 且路由层自己做段校验（拒 `..`、分隔符）。
                     || path.starts_with("/api/v1/releases/artifact/")
             }
-            ListenerScope::Admin => path == "/api/v1/admin" || path.starts_with("/api/v1/admin/"),
-            ListenerScope::Open => path == "/api/v1/open" || path.starts_with("/api/v1/open/"),
+            ListenerScope::Admin => {
+                path == "/api/v1/admin"
+                    || path.starts_with("/api/v1/admin/")
+                    || path == "/api/v1/interfaces"
+                    || path.starts_with("/api/v1/interfaces/")
+            }
+            ListenerScope::Internal => {
+                path == "/api/v1/open/atlas" || path.starts_with("/api/v1/open/atlas/")
+            }
+            ListenerScope::Open => {
+                let is_open = path == "/api/v1/open" || path.starts_with("/api/v1/open/");
+                let is_platform_service =
+                    path == "/api/v1/open/atlas" || path.starts_with("/api/v1/open/atlas/");
+                is_open && !is_platform_service
+            }
             ListenerScope::Combined => {
                 ListenerScope::Gateway.allows(path) || ListenerScope::Admin.allows(path)
             }
@@ -341,6 +362,7 @@ impl ListenerScope {
         match self {
             ListenerScope::Gateway => "gateway",
             ListenerScope::Admin => "admin",
+            ListenerScope::Internal => "internal",
             ListenerScope::Open => "open",
             ListenerScope::Combined => "combined",
         }
@@ -372,6 +394,23 @@ pub fn admin_router(
     scoped_router(
         state_of(config, store, gateway_ca, proxy, credentials, true),
         ListenerScope::Admin,
+    )
+}
+
+/// 平台服务面（**内网**）：只挂 `/api/v1/open/atlas/**` + `/api/v1/version`。
+///
+/// 面向 Atlas 等平台内部服务；与管理面分开端口与白名单。第一阶段鉴权复用
+/// admin / api bearer（见 `admin_auth::require_atlas_data_bearer`）。
+pub fn internal_router(
+    config: CenterConfig,
+    store: Arc<dyn Store>,
+    gateway_ca: Arc<crate::infra::gateway_ca::GatewayCa>,
+    proxy: Option<Arc<crate::wparse_proxy::WparseProxy>>,
+    credentials: Option<CredentialVerifier>,
+) -> Router {
+    scoped_router(
+        state_of(config, store, gateway_ca, proxy, credentials, false),
+        ListenerScope::Internal,
     )
 }
 
@@ -757,8 +796,47 @@ pub fn router_for(state: ApiState) -> Router {
             "/api/v1/open/openapi.json",
             get(open_api_admin::open_openapi_document),
         )
+        // 平台服务面：Atlas 推送的数据快照（内网接收 + 文件落盘 + ETag 读回）。
+        // `kind` 由 Atlas 推送服务决定，Center 不解析业务语义。鉴权接受 admin 或 api bearer。
+        .route(
+            "/api/v1/open/atlas/snapshots/{kind}",
+            get(get_atlas_snapshot)
+                .put(put_atlas_snapshot)
+                .layer(atlas_data::snapshot_body_limit()),
+        )
+        // 网关面：同一份快照的 mTLS 读取口（gwlinkd 代表网关拉取；租户取自绑定表）。
+        .route(
+            "/api/v1/gateway/atlas/snapshots/{kind}",
+            get(get_gateway_atlas_snapshot),
+        )
         // 管理面：开放面探活 + OpenAPI（控制台「接口可用性」页的数据源）。
         .route("/api/v1/admin/open-api", get(open_api_admin::admin_open_api))
+        // 公开 AI 文档（无需令牌）：汇总全部接口面的 OpenAPI 3.1 JSON / 紧凑 Markdown。
+        .route(
+            "/api/v1/interfaces/openapi.json",
+            get(interface_specs::public_openapi),
+        )
+        .route(
+            "/api/v1/interfaces/llms.txt",
+            get(interface_specs::public_llms),
+        )
+        // 管理面：客户侧 / 平台服务面接口清单（AI 读取：OpenAPI 3.1 + 紧凑 llms.txt）。
+        .route(
+            "/api/v1/admin/interfaces/gateway/openapi.json",
+            get(interface_specs::admin_gateway_openapi),
+        )
+        .route(
+            "/api/v1/admin/interfaces/gateway/llms.txt",
+            get(interface_specs::admin_gateway_llms),
+        )
+        .route(
+            "/api/v1/admin/interfaces/internal/openapi.json",
+            get(interface_specs::admin_internal_openapi),
+        )
+        .route(
+            "/api/v1/admin/interfaces/internal/llms.txt",
+            get(interface_specs::admin_internal_llms),
+        )
         // 管理面：拿第三方的 `api` 令牌**回环**真调一次（控制台「执行」按钮）。
         // 只收令牌：调哪几条写在 handler 里，调用方给不了 URL / 方法。
         .route(
@@ -786,6 +864,11 @@ mod scope_tests {
             .route("/api/v1/version", get(|| async { "v" }))
             .route("/api/v1/gateway/status", post(|| async { "gw" }))
             .route("/api/v1/admin/gateways", get(|| async { "admin" }))
+            .route("/api/v1/interfaces/llms.txt", get(|| async { "llms" }))
+            .route(
+                "/api/v1/open/atlas/snapshots/{kind}",
+                get(|| async { "internal" }),
+            )
             .route("/api/v1/open/capabilities", get(|| async { "open" }))
             .route(
                 "/api/v1/releases/artifact/{component}/{version}/{filename}",
@@ -839,7 +922,11 @@ mod scope_tests {
         assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
 
         // 管理面 / 网关面不吃这套头：别让页面以为管理面也能被外部网页调。
-        for scope in [ListenerScope::Admin, ListenerScope::Gateway] {
+        for scope in [
+            ListenerScope::Admin,
+            ListenerScope::Internal,
+            ListenerScope::Gateway,
+        ] {
             let response = respond(scope, Method::GET, "/api/v1/admin/gateways").await;
             assert!(
                 response
@@ -939,6 +1026,7 @@ mod scope_tests {
         for path in &paths {
             if !ListenerScope::Gateway.allows(path)
                 && !ListenerScope::Admin.allows(path)
+                && !ListenerScope::Internal.allows(path)
                 && !ListenerScope::Open.allows(path)
             {
                 unassigned.push(path.clone());
@@ -948,6 +1036,24 @@ mod scope_tests {
                 assert!(
                     !ListenerScope::Gateway.allows(path),
                     "管理面路由 {path} 不能出现在网关面"
+                );
+            }
+            // 方向性：平台服务路由（`/api/v1/open/atlas/**`）只属于 internal listener；
+            // 不能出现在网关面 / 管理面 / 开放面 / 单 listener 上。
+            if path.starts_with("/api/v1/open/atlas/") {
+                assert!(
+                    ListenerScope::Internal.allows(path),
+                    "平台服务路由 {path} 必须由 internal listener 放行"
+                );
+                assert!(
+                    !ListenerScope::Gateway.allows(path)
+                        && !ListenerScope::Admin.allows(path)
+                        && !ListenerScope::Open.allows(path),
+                    "平台服务路由 {path} 不能出现在网关面 / 管理面 / 开放面"
+                );
+                assert!(
+                    !ListenerScope::Combined.allows(path),
+                    "平台服务路由 {path} 不能出现在未拆面的单 listener 上"
                 );
             }
             // 方向性：开放面路由只属于开放 listener，且**不能**被单 listener 模式带出去。
@@ -965,7 +1071,7 @@ mod scope_tests {
         assert!(
             unassigned.is_empty(),
             "这些路由三个 listener 都不放行（会被静默 404）：{unassigned:#?}\n\
-             要么把它归到 /api/v1/admin、/api/v1/gateway 或 /api/v1/open 前缀，\
+             要么把它归到 /api/v1/admin、/api/v1/gateway、/api/v1/interfaces 或 /api/v1/open 前缀，\
              要么明确加进 ListenerScope 的白名单"
         );
     }
@@ -977,7 +1083,9 @@ mod scope_tests {
         for prefix in [
             "/api/v1/gateway/",
             "/api/v1/admin/",
+            "/api/v1/interfaces/",
             "/api/v1/open/",
+            "/api/v1/open/atlas/",
             "/api/v1/releases/artifact/",
         ] {
             assert!(
@@ -996,6 +1104,10 @@ mod scope_tests {
         );
         assert_eq!(
             status(admin, Method::GET, "/api/v1/version").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(admin, Method::GET, "/api/v1/interfaces/llms.txt").await,
             StatusCode::OK
         );
         // 网关面路由不在管理 listener 上（反向隔离，避免管理口被当成网关口用）。
@@ -1018,6 +1130,11 @@ mod scope_tests {
             StatusCode::OK
         );
         assert_eq!(
+            status(open, Method::GET, "/api/v1/open/atlas/snapshots/s").await,
+            StatusCode::NOT_FOUND,
+            "平台服务路由不在开放 listener 上"
+        );
+        assert_eq!(
             status(open, Method::GET, "/api/v1/admin/gateways").await,
             StatusCode::NOT_FOUND
         );
@@ -1027,7 +1144,7 @@ mod scope_tests {
         );
     }
 
-    /// 未拆面的单 listener（旧行为）**不**附带开放面：第三方入口必须独立 listener。
+    /// 未拆面的单 listener（旧行为）**不**附带平台服务面 / 开放面：两者必须独立 listener。
     #[tokio::test]
     async fn combined_face_does_not_expose_the_open_routes() {
         let combined = ListenerScope::Combined;
@@ -1036,8 +1153,38 @@ mod scope_tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
+            status(combined, Method::GET, "/api/v1/open/atlas/snapshots/s").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
             status(combined, Method::GET, "/api/v1/admin/gateways").await,
             StatusCode::OK
+        );
+    }
+
+    /// 平台服务面只挂 `/api/v1/open/atlas/**`：管理面 / 网关面 / 开放面都不通。
+    #[tokio::test]
+    async fn internal_face_exposes_only_internal_routes() {
+        let internal = ListenerScope::Internal;
+        assert_eq!(
+            status(internal, Method::GET, "/api/v1/open/atlas/snapshots/s").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(internal, Method::GET, "/api/v1/version").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(internal, Method::GET, "/api/v1/admin/gateways").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(internal, Method::POST, "/api/v1/gateway/status").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(internal, Method::GET, "/api/v1/open/capabilities").await,
+            StatusCode::NOT_FOUND
         );
     }
 
@@ -1062,6 +1209,56 @@ mod scope_tests {
         assert!(capped.ends_with("…\n"), "{capped}");
     }
 
+    /// 两份面规格必须真实覆盖各自前缀下的每一条路由（新增路由却没进文档 = 漏宣）。
+    #[test]
+    fn face_specs_cover_every_route_and_llms_is_complete() {
+        let paths = route_literals(include_str!("mod.rs"));
+        let gateway_doc = super::interface_specs::gateway_openapi_document("https://gw.example");
+        let internal_doc =
+            super::interface_specs::internal_openapi_document("https://internal.example");
+        for path in &paths {
+            if path.starts_with("/api/v1/gateway/") || path == "/api/v1/version" {
+                assert!(
+                    gateway_doc["paths"].get(path).is_some(),
+                    "客户侧 OpenAPI 漏了路由 {path}"
+                );
+            }
+            if path.starts_with("/api/v1/open/atlas/") {
+                assert!(
+                    internal_doc["paths"].get(path).is_some(),
+                    "平台服务面 OpenAPI 漏了路由 {path}"
+                );
+            }
+        }
+        let llms = super::interface_specs::render_llms_txt(
+            "客户侧接口",
+            "描述",
+            Some("https://gw.example"),
+            "mTLS",
+            &gateway_doc,
+        );
+        assert!(llms.contains("Base URL: https://gw.example"), "{llms}");
+        assert!(llms.contains("鉴权: mTLS"), "{llms}");
+        assert!(llms.contains("### GET /api/v1/gateway/commands"), "{llms}");
+        assert!(llms.contains("### POST /api/v1/gateway/status"), "{llms}");
+        assert!(llms.contains("401"), "错误码 / 响应应写入 llms.txt");
+        let internal_llms = super::interface_specs::render_llms_txt(
+            "平台服务接口",
+            "描述",
+            Some("https://internal.example"),
+            "Bearer",
+            &internal_doc,
+        );
+        assert!(
+            internal_llms.contains("### PUT /api/v1/open/atlas/snapshots/{kind}"),
+            "{internal_llms}"
+        );
+        assert!(
+            internal_llms.contains("### GET /api/v1/open/atlas/snapshots/{kind}"),
+            "{internal_llms}"
+        );
+    }
+
     #[test]
     fn scope_prefix_matching_has_no_false_positives() {
         // 只有精确前缀或 `/` 分隔的子路径算命中：`gatewayfoo` 不能被 `gateway` 放行。
@@ -1072,6 +1269,16 @@ mod scope_tests {
         assert!(ListenerScope::Admin.allows("/api/v1/admin"));
         assert!(ListenerScope::Admin.allows("/api/v1/admin/gateways"));
         assert!(!ListenerScope::Admin.allows("/api/v1/adminx"));
+        assert!(ListenerScope::Admin.allows("/api/v1/interfaces/llms.txt"));
+        assert!(!ListenerScope::Admin.allows("/api/v1/interfacesfoo"));
+        assert!(!ListenerScope::Gateway.allows("/api/v1/interfaces/llms.txt"));
         assert!(!ListenerScope::Admin.allows("/api/v1/gateway/status"));
+        assert!(ListenerScope::Internal.allows("/api/v1/open/atlas"));
+        assert!(ListenerScope::Internal.allows("/api/v1/open/atlas/snapshots/s"));
+        assert!(!ListenerScope::Internal.allows("/api/v1/open/atlasx"));
+        assert!(!ListenerScope::Internal.allows("/api/v1/open/capabilities"));
+        assert!(!ListenerScope::Internal.allows("/api/v1/admin/gateways"));
+        assert!(ListenerScope::Open.allows("/api/v1/open/capabilities"));
+        assert!(!ListenerScope::Open.allows("/api/v1/open/atlas/snapshots/s"));
     }
 }
