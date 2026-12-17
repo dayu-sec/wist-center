@@ -5,6 +5,17 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.48.1-alpha] - 2026-12-17
+
+**修正：平台服务路由随原 OPEN listener 暴露，不再要求新增端口。**
+
+### 变更
+
+- `ListenerScope::Open` 放行 `/api/v1/open/atlas/**`：Atlas 快照接口默认复用现有
+  `server.open_addr`（开放面 listener / 原 OPEN 端口），无需配置新的平台服务端口。
+- `server.internal_addr` 保留为可选的独立内网 listener；未配置时平台服务文档与
+  公开 AI 文档的 base URL 自动回落到 `server.open_public_url`。
+
 ## [0.48.0-alpha] - 2026-12-17
 
 **调查新增限时流量观测题目 `flow-watch`（#68）。**
