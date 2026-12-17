@@ -5,6 +5,16 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.48.3-alpha] - 2026-12-18
+
+### 修复
+
+- 开放面调查（`POST /api/v1/open/investigations`）提前校验 `flow-watch` 参数，`dry_run`
+  与真实下发同口径：`duration_seconds` 限 `1..=1800`；`cidrs` 必须是合法 IPv4/IPv6 CIDR
+  （显式前缀、主机位为 0、不重复、最多 64 项）；`ports` 限 `1..=65535` 且不重复（最多 64 项）；
+  `ifname` 限 1..=15 字符、不得为 `auto`；非 `flow-watch` 题面不接受这些参数。
+- OpenAPI 同步补齐 `flow-watch` 参数的约束说明（`maxItems` / `maxLength` / `pattern`）。
+
 ## [0.48.2-alpha] - 2026-12-17
 
 ### 修复

@@ -1449,21 +1449,26 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 1800,
-                            "description": "flow-watch：限时观测时长（秒，缺省 600）"
+                            "description": "flow-watch：限时观测时长（1..=1800 秒，缺省 600）；仅 topic=flow-watch"
                         },
                         "cidrs": {
                             "type": "array",
+                            "maxItems": 64,
                             "items": { "type": "string" },
-                            "description": "flow-watch：关注网段（缺省 RFC1918 + IPv6 ULA）"
+                            "description": "flow-watch：关注网段（IPv4/IPv6 CIDR，主机位为 0、不重复；缺省 RFC1918 + IPv6 ULA）"
                         },
                         "ports": {
                             "type": "array",
+                            "maxItems": 64,
                             "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                            "description": "flow-watch：关注端口（缺省常见横向移动端口）"
+                            "description": "flow-watch：关注端口（1..=65535、不重复；缺省常见横向移动端口）"
                         },
                         "ifname": {
                             "type": "string",
-                            "description": "flow-watch：限定网卡名（缺省全部物理网卡）"
+                            "minLength": 1,
+                            "maxLength": 15,
+                            "pattern": "^[A-Za-z0-9_.@-]+$",
+                            "description": "flow-watch：限定网卡名（1..=15 字符，不能为 auto；缺省全部物理网卡）"
                         }
                     }
                 },
