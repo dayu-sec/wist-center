@@ -5,6 +5,13 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.48.2-alpha] - 2026-12-17
+
+### 修复
+
+- 开放面 OpenAPI 补齐 `flow-watch` 新参数（`duration_seconds` / `cidrs` / `ports` /
+  `ifname`）与题面枚举；文档与真实请求 struct 对齐。
+
 ## [0.48.1-alpha] - 2026-12-17
 
 **修正：平台服务路由随原 OPEN listener 暴露，不再要求新增端口。**

@@ -3,7 +3,9 @@
 //! ## 契约形状（刻意只有一个）
 //!
 //! 寻址只有一种：`customer_id + host_ip`，三个业务字段全部必填。
-//! 没有 `target` 包装、没有二选一、没有题面参数 —— 能通过 schema 的报文就是能执行的报文。
+//! 没有 `target` 包装、没有二选一；题面参数可选且全部显式等价于 `flow-watch` 的
+//! 时限/关注范围（`duration_seconds` / `cidrs` / `ports` / `ifname`），
+//! 能通过 schema 的报文就是能执行的报文。
 //! 按 `agent_id` 下发是内部动作，走管理面路径参数
 //! （`POST /api/v1/admin/gateways/{gw}/agents/{agent}/investigations`）。
 //!

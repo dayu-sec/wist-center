@@ -1431,7 +1431,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         },
                         "topic": {
                             "type": "string",
-                            "enum": ["disk", "load", "accounts", "persistence", "exposure", "telemetry-health"],
+                            "enum": ["disk", "load", "accounts", "persistence", "exposure", "telemetry-health", "flow-watch"],
                             "description": "调查题面（闭集）"
                         },
                         "external_ref": {
@@ -1444,6 +1444,26 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                             "enum": ["reject", "queue"],
                             "default": "reject",
                             "description": "同一主机已有未回执调查时的行为：reject 直接 409；queue 排 FIFO 等待（深度由网关固定为 3）"
+                        },
+                        "duration_seconds": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1800,
+                            "description": "flow-watch：限时观测时长（秒，缺省 600）"
+                        },
+                        "cidrs": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "flow-watch：关注网段（缺省 RFC1918 + IPv6 ULA）"
+                        },
+                        "ports": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            "description": "flow-watch：关注端口（缺省常见横向移动端口）"
+                        },
+                        "ifname": {
+                            "type": "string",
+                            "description": "flow-watch：限定网卡名（缺省全部物理网卡）"
                         }
                     }
                 },
@@ -1630,7 +1650,17 @@ mod tests {
         let properties = request["properties"].as_object().expect("properties");
         assert_eq!(
             properties.keys().cloned().collect::<Vec<_>>(),
-            vec!["customer_id", "external_ref", "host_ip", "on_busy", "topic"]
+            vec![
+                "cidrs",
+                "customer_id",
+                "duration_seconds",
+                "external_ref",
+                "host_ip",
+                "ifname",
+                "on_busy",
+                "ports",
+                "topic"
+            ]
         );
         // 旧设计的两层包装与题面参数都不该再出现。
         assert!(
