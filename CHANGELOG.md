@@ -5,6 +5,29 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.47.0-alpha] - 2026-12-17
+
+**接口面补齐：平台服务面 / Atlas 数据快照 / 公开 AI 接口文档。**
+
+### 新增
+
+- 平台服务面独立内网 listener：`server.internal_addr`（`WARP_INSIGHT_CENTER_INTERNAL_ADDR`），
+  只暴露 `/api/v1/open/atlas/**` + `/api/v1/version`，与网关面 / 管理面 / 开放面互斥。
+- Atlas 数据快照：`PUT|GET /api/v1/open/atlas/snapshots/{kind}?tenant=<cust_id>`
+  （admin / api Bearer；每个 tenant + kind 只保留最新一份，sha256 幂等、原子落盘、ETag / 304）；
+  网关面 `GET /api/v1/gateway/atlas/snapshots/{kind}?gateway_id=<id>`（mTLS，租户取自网关绑定表）。
+- 公开 AI 阅读端点（无需令牌）：`GET /api/v1/interfaces/openapi.json`（汇总客户侧 / 平台服务面 /
+  第三方开放面 OpenAPI 3.1，path-level servers 标明各面基地址）与 `GET /api/v1/interfaces/llms.txt`
+  （同源紧凑 Markdown）。
+- 管理面接口规格端点：`GET /api/v1/admin/interfaces/{gateway,internal}/{openapi.json,llms.txt}`；
+  `GET /api/v1/admin/open-api` 返回 `groups[]` 接口面分组与单面文档。
+
+### 变更
+
+- 平台服务路由统一挂 `/api/v1/open/atlas/**`；开放面 listener 通过 `ListenerScope::Open`
+  显式排除该前缀，内部 / 开放两面共用前缀但路由互斥。
+- 配置示例 `wist-center.toml` 与 README 补充 `server.internal_addr`、快照与接口文档说明。
+
 ## [0.46.0-alpha] - 2026-12-16
 
 **调查支持排队，调用方可看到配额与在飞状态。**
