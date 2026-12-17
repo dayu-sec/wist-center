@@ -60,6 +60,7 @@ pub(crate) const INVESTIGATE_TOPICS: &[&str] = &[
     "persistence",
     "exposure",
     "telemetry-health",
+    "flow-watch",
 ];
 
 /// gwlinkd 版本是否 ≥ `min`。
@@ -196,7 +197,16 @@ fn wire_for(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>
             let mut body = serde_json::Map::new();
             body.insert("agent_id".to_string(), Value::String(agent_id.to_string()));
             body.insert("topic".to_string(), Value::String(topic.to_string()));
-            for key in ["top", "min_size", "depth", "max_seconds"] {
+            for key in [
+                "top",
+                "min_size",
+                "depth",
+                "max_seconds",
+                "duration_seconds",
+                "cidrs",
+                "ports",
+                "ifname",
+            ] {
                 if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
                     body.insert(key.to_string(), value.clone());
                 }

@@ -5,6 +5,17 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.48.0-alpha] - 2026-12-17
+
+**调查新增限时流量观测题目 `flow-watch`（#68）。**
+
+### 新增
+
+- 管理中心调查下发与第三方开放面调查请求支持 `flow-watch` 参数：
+  `duration_seconds` / `cidrs` / `ports` / `ifname`，并原样透传到网关 wire body。
+- `GET /api/v1/open/capabilities` 与调查题面词表新增 `flow-watch`
+  （Linux，限时内网流量观测）。
+
 ## [0.47.0-alpha] - 2026-12-17
 
 **接口面补齐：平台服务面 / Atlas 数据快照 / 公开 AI 接口文档。**

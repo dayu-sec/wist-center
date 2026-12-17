@@ -74,6 +74,18 @@ pub struct LaunchInvestigationRequest {
     /// 在飞时怎么办：缺省 / `reject` 直接拒绝；`queue` 排 FIFO 等待。
     #[serde(default)]
     pub on_busy: Option<String>,
+    /// `flow-watch`：观测时长（秒；网关夹紧）。
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    /// `flow-watch`：关注网段。
+    #[serde(default)]
+    pub cidrs: Option<Vec<String>>,
+    /// `flow-watch`：关注端口。
+    #[serde(default)]
+    pub ports: Option<Vec<u16>>,
+    /// `flow-watch`：限定网卡名。
+    #[serde(default)]
+    pub ifname: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -218,6 +230,31 @@ pub async fn admin_launch_agent_investigation(
         ("min_size", request.min_size.map(Value::from)),
         ("depth", request.depth.map(Value::from)),
         ("max_seconds", request.max_seconds.map(Value::from)),
+        (
+            "duration_seconds",
+            request.duration_seconds.map(Value::from),
+        ),
+        (
+            "cidrs",
+            request
+                .cidrs
+                .as_ref()
+                .map(|values| serde_json::json!(values)),
+        ),
+        (
+            "ports",
+            request
+                .ports
+                .as_ref()
+                .map(|values| serde_json::json!(values)),
+        ),
+        (
+            "ifname",
+            request
+                .ifname
+                .as_ref()
+                .map(|value| Value::String(value.clone())),
+        ),
     ] {
         if let Some(value) = value {
             payload.insert(key.to_string(), value);

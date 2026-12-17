@@ -70,6 +70,12 @@ const TOPIC_SPECS: &[TopicSpec] = &[
         summary: "配好的安全日志源还活着吗（“我们瞎了多久”）",
         platforms: &["linux", "macos"],
     },
+    TopicSpec {
+        id: "flow-watch",
+        label: "限时流量观测",
+        summary: "按网段/端口在一段时间内采集内网会话，到期自动停止（WatchFlow）",
+        platforms: &["linux"],
+    },
 ];
 
 /// 题面 id 是否在闭集里（下发接口用同一个词表）。
@@ -605,7 +611,8 @@ mod tests {
                 "accounts",
                 "persistence",
                 "exposure",
-                "telemetry-health"
+                "telemetry-health",
+                "flow-watch"
             ]
         );
         assert!(is_known_topic("disk"));
