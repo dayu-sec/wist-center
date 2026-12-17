@@ -126,8 +126,8 @@ pub struct CenterConfig {
     /// 管理面监听地址（**内网**）：只挂 `/api/v1/admin/**` + `/api/v1/version`，不校客户端证书。
     /// 缺省（`None`）= 不拆监听器（两者共用 `listen_addr`），保留旧行为。
     pub admin_addr: Option<String>,
-    /// 平台服务面监听地址（**内网**）：只挂 `/api/v1/open/atlas/**` + `/api/v1/version`，
-    /// 面向 Atlas / ingest 等平台内部服务。缺省（`None`）= 不启动该面。
+    /// 可选平台服务面独立内网 listener：只挂 `/api/v1/open/atlas/**` + `/api/v1/version`。
+    /// 缺省（`None`）= 平台服务路由随开放面 listener 暴露，不单独起面。
     pub internal_addr: Option<String>,
     /// 开放面监听地址（**公网**）：第三方调查 API，只挂 `/api/v1/open/**` + `/api/v1/version`。
     /// `None` = 不启动开放面（默认）；配了要求 `[credentials]` 已启用。

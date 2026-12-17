@@ -308,16 +308,16 @@ pub enum ListenerScope {
     Gateway,
     /// 内网：`/api/v1/admin/**` + `/api/v1/interfaces/**`（公开 AI 文档）+ `/api/v1/version`。
     Admin,
-    /// 内网（平台服务）：平台服务路由（`/api/v1/open/atlas/**`）+ `/api/v1/version`。
-    /// 面向 Atlas / ingest 等平台内部服务，与管理面分开端口与白名单；
-    /// 与开放面共用 `/api/v1/open` 前缀，但只放平台服务路由（不放第三方调查路由）。
+    /// 可选独立内网 listener：只放平台服务路由（`/api/v1/open/atlas/**`）+ `/api/v1/version`。
+    /// 面向 Atlas / ingest 等平台内部服务；未配置 `server.internal_addr` 时这些路由
+    /// 随 [Self::Open] listener 暴露（同在 `/api/v1/open` 前缀下）。
     Internal,
-    /// 公网（第三方）：`/api/v1/open/**` + `/api/v1/version`。
+    /// 开放面：`/api/v1/open/**`（含平台服务路由 `/api/v1/open/atlas/**`）+ `/api/v1/version`。
     Open,
-    /// 未拆面的单 listener（旧行为）：网关面 + 管理面，**刻意不含平台服务面 / 开放面**。
+    /// 未拆面的单 listener（旧行为）：网关面 + 管理面，**刻意不含开放面**。
     ///
-    /// 第三方入口必须独立 listener（独立端口 / 独立白名单 / 独立 TLS 证书），
-    /// 平台服务面同样只在显式配置 `server.internal_addr` 时单独起。
+    /// 第三方入口必须独立 listener（独立端口 / 独立白名单 / 独立 TLS 证书）；
+    /// 平台服务路由也走开放面 listener（除非显式配了独立 `server.internal_addr`）。
     Combined,
 }
 
@@ -346,12 +346,7 @@ impl ListenerScope {
             ListenerScope::Internal => {
                 path == "/api/v1/open/atlas" || path.starts_with("/api/v1/open/atlas/")
             }
-            ListenerScope::Open => {
-                let is_open = path == "/api/v1/open" || path.starts_with("/api/v1/open/");
-                let is_platform_service =
-                    path == "/api/v1/open/atlas" || path.starts_with("/api/v1/open/atlas/");
-                is_open && !is_platform_service
-            }
+            ListenerScope::Open => path == "/api/v1/open" || path.starts_with("/api/v1/open/"),
             ListenerScope::Combined => {
                 ListenerScope::Gateway.allows(path) || ListenerScope::Admin.allows(path)
             }
@@ -397,10 +392,10 @@ pub fn admin_router(
     )
 }
 
-/// 平台服务面（**内网**）：只挂 `/api/v1/open/atlas/**` + `/api/v1/version`。
+/// 可选独立平台服务面（**内网**）：只挂 `/api/v1/open/atlas/**` + `/api/v1/version`。
 ///
-/// 面向 Atlas 等平台内部服务；与管理面分开端口与白名单。第一阶段鉴权复用
-/// admin / api bearer（见 `admin_auth::require_atlas_data_bearer`）。
+/// 未配置 `server.internal_addr` 时，平台服务路由随 [open_router]（`/api/v1/open/**`）
+/// 一起暴露。第一阶段鉴权复用 admin / api bearer（见 `admin_auth::require_atlas_data_bearer`）。
 pub fn internal_router(
     config: CenterConfig,
     store: Arc<dyn Store>,
@@ -414,7 +409,7 @@ pub fn internal_router(
     )
 }
 
-/// 开放面（**第三方**）：只挂 `/api/v1/open/**` + `/api/v1/version`。
+/// 开放面：只挂 `/api/v1/open/**` + `/api/v1/version`（含平台服务路由 `/api/v1/open/atlas/**`）。
 ///
 /// 第三方没有网关客户端证书，身份只来自 wis-cred 的 Bearer token；
 /// 因此 main 里用 server-only TLS（不校客户端证书）。
@@ -1038,18 +1033,16 @@ mod scope_tests {
                     "管理面路由 {path} 不能出现在网关面"
                 );
             }
-            // 方向性：平台服务路由（`/api/v1/open/atlas/**`）只属于 internal listener；
-            // 不能出现在网关面 / 管理面 / 开放面 / 单 listener 上。
+            // 方向性：平台服务路由（`/api/v1/open/atlas/**`）走开放面 listener
+            // （可选独立 internal listener 也放行）；不能出现在网关面 / 管理面 / 单 listener 上。
             if path.starts_with("/api/v1/open/atlas/") {
                 assert!(
-                    ListenerScope::Internal.allows(path),
-                    "平台服务路由 {path} 必须由 internal listener 放行"
+                    ListenerScope::Open.allows(path) && ListenerScope::Internal.allows(path),
+                    "平台服务路由 {path} 必须由开放面（以及可选 internal）listener 放行"
                 );
                 assert!(
-                    !ListenerScope::Gateway.allows(path)
-                        && !ListenerScope::Admin.allows(path)
-                        && !ListenerScope::Open.allows(path),
-                    "平台服务路由 {path} 不能出现在网关面 / 管理面 / 开放面"
+                    !ListenerScope::Gateway.allows(path) && !ListenerScope::Admin.allows(path),
+                    "平台服务路由 {path} 不能出现在网关面 / 管理面"
                 );
                 assert!(
                     !ListenerScope::Combined.allows(path),
@@ -1131,8 +1124,8 @@ mod scope_tests {
         );
         assert_eq!(
             status(open, Method::GET, "/api/v1/open/atlas/snapshots/s").await,
-            StatusCode::NOT_FOUND,
-            "平台服务路由不在开放 listener 上"
+            StatusCode::OK,
+            "平台服务路由随开放 listener 暴露"
         );
         assert_eq!(
             status(open, Method::GET, "/api/v1/admin/gateways").await,
@@ -1162,7 +1155,7 @@ mod scope_tests {
         );
     }
 
-    /// 平台服务面只挂 `/api/v1/open/atlas/**`：管理面 / 网关面 / 开放面都不通。
+    /// 可选独立平台服务面只挂 `/api/v1/open/atlas/**`：管理面 / 网关面 / 开放面业务路由都不通。
     #[tokio::test]
     async fn internal_face_exposes_only_internal_routes() {
         let internal = ListenerScope::Internal;
@@ -1279,6 +1272,6 @@ mod scope_tests {
         assert!(!ListenerScope::Internal.allows("/api/v1/open/capabilities"));
         assert!(!ListenerScope::Internal.allows("/api/v1/admin/gateways"));
         assert!(ListenerScope::Open.allows("/api/v1/open/capabilities"));
-        assert!(!ListenerScope::Open.allows("/api/v1/open/atlas/snapshots/s"));
+        assert!(ListenerScope::Open.allows("/api/v1/open/atlas/snapshots/s"));
     }
 }

@@ -15,8 +15,8 @@
 
 [server]
 listen_addr = "127.0.0.1:3100"
-# 平台服务面（内网）：独立 listener，只挂 `/api/v1/open/atlas/**`。
-# 面向 Atlas 等平台内部服务；不配 = 不启用该面，且不得与网关面 / 管理面 / 开放面同端口。
+# 可选：平台服务面独立内网 listener，只挂 `/api/v1/open/atlas/**`。
+# 不配 = 平台服务路由随 `open_addr`（开放面 listener）暴露；配了必须与其它面不同端口。
 # internal_addr = "127.0.0.1:3105"
 # 开放面（第三方调查 API）：独立 listener，只挂 `/api/v1/open/**`。
 # 不配 = 不启用；配了要求 `[credentials].enabled = true`，且不得与网关面 / 管理面同端口。

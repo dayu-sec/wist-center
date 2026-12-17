@@ -281,7 +281,7 @@ be reused. Approval needs an active wparse-proxy as well — if the queue is unr
 | --- | --- | --- |
 | `WARP_INSIGHT_CENTER_LISTEN` | `127.0.0.1:3100` | HTTP listen address. |
 | `WARP_INSIGHT_CENTER_ADMIN_ADDR` | *(unset)* | Admin-face listener (`/api/v1/admin/**`); unset keeps the legacy single-listener behavior. |
-| `WARP_INSIGHT_CENTER_INTERNAL_ADDR` | *(unset)* | Platform-service listener (`/api/v1/open/atlas/**`); unset does not start the internal face. |
+| `WARP_INSIGHT_CENTER_INTERNAL_ADDR` | *(unset)* | Optional dedicated platform-service listener (`/api/v1/open/atlas/**`); unset means these routes are served on the open listener (`server.open_addr`). |
 | `WARP_INSIGHT_CENTER_PUBLIC_URL` | `https://center.warpinsight.example` | Externally reachable base URL, used to build the gateway init URL. Must fall inside the control-center certificate SANs. Overrides the site layer. |
 | `WARP_INSIGHT_CENTER_HMAC_SECRET` | dev placeholder | HMAC-SHA256 key used to derive RegistTokens. **Must be set in production.** Rotating it does not invalidate existing credentials, since only the derived hashes are stored. |
 | `WARP_INSIGHT_CENTER_DATABASE_URL` | *(unset)* | PostgreSQL DSN. Unset or empty → JSON file store. |
@@ -409,10 +409,11 @@ All require the admin Bearer token:
 
 ### Platform-facing (internal)
 
-Mounted on a **separate listener** (`server.internal_addr`), never on the gateway, admin, or open
-face, and never on the single-listener (combined) face. Configured via `server.internal_addr` or
-`WARP_INSIGHT_CENTER_INTERNAL_ADDR`. First-phase authentication reuses the admin / api bearer
-credentials.
+Platform-service routes under `/api/v1/open/atlas/**` are served on the **open listener**
+(`server.open_addr`) by default, and may optionally be split onto a dedicated listener with
+`server.internal_addr` / `WARP_INSIGHT_CENTER_INTERNAL_ADDR`. They are never exposed on the
+gateway, admin, or single-listener (combined) face. First-phase authentication reuses the
+admin / api bearer credentials.
 
 | Method | Path | Credential |
 | --- | --- | --- |

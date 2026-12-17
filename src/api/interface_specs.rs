@@ -513,7 +513,7 @@ pub(super) fn internal_openapi_document(base_url: &str) -> Value {
         "info": {
             "title": "WistCenter 平台服务接口",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "面向 Atlas / ingest 等平台内部服务的独立内网接口面（server.internal_addr，路径前缀 /api/v1/open/atlas/**）。第一阶段鉴权复用 admin / api bearer 令牌。"
+            "description": "面向 Atlas / ingest 等平台内部服务的接口（路径前缀 /api/v1/open/atlas/**）；随开放面 listener 暴露，配了 server.internal_addr 时走独立内网 listener。第一阶段鉴权复用 admin / api bearer 令牌。"
         },
         "servers": [{ "url": server, "description": "中心平台服务面监听地址" }],
         "security": bearer_security(),
@@ -661,7 +661,7 @@ pub(super) fn public_llms_txt(state: &ApiState) -> String {
     push_face_llms(
         &mut out,
         "平台服务面（internal）",
-        "面向 Atlas / ingest 等平台内部服务的独立内网面；路径前缀 /api/v1/open/atlas/**，只在平台服务 listener 暴露。",
+        "面向 Atlas / ingest 等平台内部服务；路径前缀 /api/v1/open/atlas/**，随开放面 listener 暴露（或独立 server.internal_addr）。",
         internal_base.as_deref(),
         INTERNAL_AUTH_LABEL,
         &internal_doc,
@@ -669,7 +669,7 @@ pub(super) fn public_llms_txt(state: &ApiState) -> String {
     push_face_llms(
         &mut out,
         "第三方开放面（open）",
-        "面向第三方的调查 API；开放面 listener 不暴露 /api/v1/open/atlas/**。",
+        "面向第三方的调查 API；平台服务路由同在 `/api/v1/open/atlas/**`。",
         open_base,
         OPEN_AUTH_LABEL,
         &open_doc,
@@ -935,17 +935,29 @@ fn gateway_base_url(state: &ApiState) -> String {
 }
 
 fn internal_base_url(state: &ApiState) -> Option<String> {
-    let addr = state.config.internal_addr.as_deref()?.trim();
-    if addr.is_empty() {
-        return None;
+    if let Some(addr) = state
+        .config
+        .internal_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+    {
+        let scheme =
+            if state.config.server_cert_path.is_some() && state.config.server_key_path.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+        return Some(format!("{scheme}://{}", loopback_host_port(addr)));
     }
-    let scheme =
-        if state.config.server_cert_path.is_some() && state.config.server_key_path.is_some() {
-            "https"
-        } else {
-            "http"
-        };
-    Some(format!("{scheme}://{}", loopback_host_port(addr)))
+    // 未拆独立 internal listener 时，平台服务路由随开放面 listener 暴露。
+    state
+        .config
+        .open_public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_string())
 }
 
 fn internal_listen_scheme(state: &ApiState) -> &'static str {
@@ -1035,7 +1047,7 @@ pub async fn admin_internal_llms(
     let document = internal_openapi_document(base_url.as_deref().unwrap_or(""));
     let text = render_llms_txt(
         "WistCenter 平台服务接口",
-        "面向 Atlas / ingest 等平台内部服务的独立内网接口面（server.internal_addr）。第一阶段复用 admin / api bearer 令牌。",
+        "面向 Atlas / ingest 等平台内部服务的接口（/api/v1/open/atlas/**）；默认随开放面 listener 暴露，配了 server.internal_addr 时走独立内网 listener。第一阶段复用 admin / api bearer 令牌。",
         base_url.as_deref(),
         INTERNAL_AUTH_LABEL,
         &document,
@@ -1100,7 +1112,7 @@ pub(super) async fn build_groups(
         json!({
             "id": "internal",
             "label": "平台服务面",
-            "description": "Atlas / ingest 等平台内部服务调用的独立内网面（/api/v1/open/atlas/**，仅平台服务 listener 暴露）。",
+            "description": "Atlas / ingest 等平台内部服务调用的接口（/api/v1/open/atlas/**）；默认随开放面 listener 暴露，配了 server.internal_addr 时独立内网 listener。",
             "prefix": "/api/v1/open/atlas",
             "enabled": internal_addr.is_some(),
             "listen_addr": internal_addr,
@@ -1121,7 +1133,7 @@ pub(super) async fn build_groups(
         json!({
             "id": "open",
             "label": "第三方开放面",
-            "description": "第三方调查 API（/api/v1/open/**，不含 /api/v1/open/atlas/**），wist-cred Bearer 令牌（api 角色）。",
+            "description": "第三方调查 API（/api/v1/open/**，含平台服务路由 /api/v1/open/atlas/**），wist-cred Bearer 令牌（api 角色）。",
             "prefix": "/api/v1/open",
             "enabled": open_enabled,
             "listen_addr": state.config.open_addr,
