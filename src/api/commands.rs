@@ -51,17 +51,23 @@ pub(super) const REPORT_AGENTS_MIN_GWLINKD: &str = "0.21.0";
 
 /// `investigate-agent` 需要 gwlinkd ≥ 0.22.0：它才知道这个 wire kind，并负责环回转发。
 pub(super) const INVESTIGATE_MIN_GWLINKD: &str = "0.22.0";
+/// 迁出通道命令（自检/观测/事实）需要 gwlinkd ≥ 0.28.0：它才知道这三个 wire kind。
+pub(super) const AGENT_CHANNELS_MIN_GWLINKD: &str =
+    wist_contracts::agent_channel::AGENT_CHANNELS_MIN_GWLINKD;
 
-/// 调查题面词表（与网关 / agentd 同一口径：只增不改名）。
-pub(crate) const INVESTIGATE_TOPICS: &[&str] = &[
-    "disk",
-    "load",
-    "accounts",
-    "persistence",
-    "exposure",
-    "telemetry-health",
-    "flow-watch",
-];
+/// 中心管理面三条迁出通道的调用方 kind（词表真源在 `wist_contracts::agent_channel`）。
+pub(crate) use wist_contracts::agent_channel::{
+    FACT_EXTRACT_CENTER_KIND as AGENT_FACT_EXTRACT_KIND,
+    SELF_CHECK_CENTER_KIND as AGENT_SELF_CHECK_KIND,
+    WATCH_FLOW_CENTER_KIND as AGENT_WATCH_FLOW_KIND,
+};
+
+/// 调查题面词表：直接引用 `wist-contracts` 注册表（不再手写第二份）。
+///
+/// 只包含 7 个 `EvidenceTable` 调查题面：`flow-watch` 已迁出到独立限时观测通道
+/// （`command_kind=watch_flow`），不再走调查下发。
+pub(crate) const INVESTIGATE_TOPICS: &[&str] =
+    wist_contracts::investigation::INVESTIGATION_TOPIC_IDS;
 
 /// gwlinkd 版本是否 ≥ `min`。
 ///
@@ -94,22 +100,11 @@ pub(super) fn gwlinkd_supports_investigate(version: Option<&str>) -> Option<bool
     gwlinkd_at_least(version, INVESTIGATE_MIN_GWLINKD)
 }
 
-/// 调查在飞策略的闭集：缺省由网关按 `reject`。
-pub(crate) const INVESTIGATE_ON_BUSY: &[&str] = &["reject", "queue"];
-
 /// 校验 `on_busy`：缺省 / `null` = 不传（由网关默认 `reject`）；其它值必须在闭集内。
 pub(crate) fn normalize_investigate_on_busy(
     raw: Option<&str>,
 ) -> Result<Option<&'static str>, String> {
-    match raw.map(str::trim) {
-        None => Ok(None),
-        Some("reject") => Ok(Some("reject")),
-        Some("queue") => Ok(Some("queue")),
-        Some(other) => Err(format!(
-            "unknown on_busy {other:?} (known: {})",
-            INVESTIGATE_ON_BUSY.join(", ")
-        )),
-    }
+    wist_contracts::investigation::normalize_investigation_on_busy(raw)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,7 +117,8 @@ struct KindSpec {
     requires_explicit_dispatch: bool,
 }
 
-/// 本期开放的 `kind`。新增 = 在这里加一行 + 实现 wire 映射（加性变更）。
+/// 本期开放的 `kind`。迁出通道的 kind 由 `wist_contracts::agent_channel` 注册表派生，
+/// 不在下面重复列出；新增通道只需改注册表（与 wire 映射）。
 const KINDS: &[KindSpec] = &[
     KindSpec {
         kind: "gateway.diagnose",
@@ -159,14 +155,51 @@ const NOT_ENABLED_KINDS: &[&str] = &[
     "investigation.run",
 ];
 
-fn kind_spec(kind: &str) -> Option<&'static KindSpec> {
-    KINDS.iter().find(|spec| spec.kind == kind)
+fn kind_spec(kind: &str) -> Option<KindSpec> {
+    if let Some(spec) = wist_contracts::agent_channel::agent_channel_by_center_kind(kind) {
+        return Some(KindSpec {
+            kind: spec.center_kind,
+            target_type: "gateway",
+            requires_explicit_dispatch: true,
+        });
+    }
+    KINDS.iter().find(|spec| spec.kind == kind).copied()
 }
 
 /// 把一个已受理的 kind + payload 翻译成「投给网关的 wire kind + body」。
 ///
-/// 返回 `None` 表示 payload 不合法（调用方错误，不进队列）。
+/// 返回 `Err` 携带可直接展示给调用方的参数错误（中心 422 的 message）。
+fn wire_for_detail(kind: &str, payload: &Value) -> Result<(&'static str, Option<String>), String> {
+    // 迁出通道：字段白名单与参数校验以 `wist_contracts::agent_channel` 为唯一真源。
+    if wist_contracts::agent_channel::agent_channel_by_center_kind(kind).is_some() {
+        let (wire_kind, body) =
+            wist_contracts::agent_channel::normalize_center_agent_payload(kind, payload)?;
+        return Ok((wire_kind, Some(body.to_string())));
+    }
+    if kind == "gateway.agent-investigate" {
+        return investigation_wire_for(payload);
+    }
+    legacy_wire_for(kind, payload).ok_or_else(|| format!("payload does not match kind `{kind}`"))
+}
+
+/// 调查下发：题面与参数按 contracts 的题面 `params` 元数据透传；`path` 不开放。
+///
+/// `command_id` 不在这里注入 —— 幂等重放的 payload 比较不能受它影响，dispatch 阶段再加。
+fn investigation_wire_for(payload: &Value) -> Result<(&'static str, Option<String>), String> {
+    let body = wist_contracts::investigation::normalize_center_investigation_payload(payload)?;
+    Ok((
+        crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
+        Some(body.to_string()),
+    ))
+}
+
+/// 旧兼容入口：返回 `None` 表示 payload 不合法（供现有调用点/测试使用）。
+#[cfg(test)]
 fn wire_for(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>)> {
+    wire_for_detail(kind, payload).ok()
+}
+
+fn legacy_wire_for(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>)> {
     match kind {
         // `diagnose` 的载荷固定为空：gwlinkd 自己决定体检项。
         "gateway.diagnose" => Some(("diagnose", None)),
@@ -180,58 +213,19 @@ fn wire_for(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>
                 _ => None,
             }
         }
-        // 调查：题面与参数原样搬运；**不开放 `path`**（目录名本身就是情报，由题目自己挑）。
-        // `command_id` 不在这里注入 —— 幂等重放的 payload 比较不能受它影响，dispatch 阶段再加。
-        "gateway.agent-investigate" => {
-            let agent_id = payload.get("agent_id").and_then(Value::as_str)?;
-            if agent_id.trim().is_empty() {
-                return None;
-            }
-            let topic = payload.get("topic").and_then(Value::as_str)?;
-            if !INVESTIGATE_TOPICS.contains(&topic) {
-                return None;
-            }
-            if payload.get("path").is_some_and(|value| !value.is_null()) {
-                return None;
-            }
-            let mut body = serde_json::Map::new();
-            body.insert("agent_id".to_string(), Value::String(agent_id.to_string()));
-            body.insert("topic".to_string(), Value::String(topic.to_string()));
-            for key in [
-                "top",
-                "min_size",
-                "depth",
-                "max_seconds",
-                "duration_seconds",
-                "cidrs",
-                "ports",
-                "ifname",
-            ] {
-                if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
-                    body.insert(key.to_string(), value.clone());
-                }
-            }
-            if let Some(value) = payload.get("on_busy").filter(|value| !value.is_null()) {
-                let raw = value.as_str()?;
-                let on_busy = normalize_investigate_on_busy(Some(raw)).ok()?;
-                body.insert(
-                    "on_busy".to_string(),
-                    Value::String(on_busy.unwrap_or("reject").to_string()),
-                );
-            }
-            Some((
-                crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
-                Some(Value::Object(body).to_string()),
-            ))
-        }
         _ => None,
     }
 }
 
+fn wire_kind_carries_command_id(wire_kind: &str) -> bool {
+    wire_kind == crate::wparse_proxy::KIND_INVESTIGATE_AGENT
+        || wist_contracts::agent_channel::agent_channel_by_wire_kind(wire_kind).is_some()
+}
+
 /// 把中心铸的 `command_id` 放进 wire body（调查用）。
 ///
-/// body 是一段由 [`wire_for`] 生成的 JSON 对象；解析不了就当空对象重建，
-/// 不因此让一条已受理的命令派不出去（真正的校验已在 `wire_for` 里做过）。
+/// body 是一段由 [`wire_for_detail`] 生成的 JSON 对象；解析不了就当空对象重建，
+/// 不因此让一条已受理的命令派不出去（真正的校验已在 `wire_for_detail` 里做过）。
 fn inject_command_id(body: &str, command_id: &str) -> String {
     let mut value: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
     if let Some(map) = value.as_object_mut() {
@@ -482,12 +476,8 @@ pub async fn create_command(
         )
         .into_response();
     }
-    if wire_for(kind, &payload).is_none() {
-        return ApiError::unprocessable(
-            codes::COMMAND_PAYLOAD_INVALID,
-            format!("payload does not match kind `{kind}`"),
-        )
-        .into_response();
+    if let Err(detail) = wire_for_detail(kind, &payload) {
+        return ApiError::unprocessable(codes::COMMAND_PAYLOAD_INVALID, detail).into_response();
     }
 
     let dispatch_now = request.dispatch_now.unwrap_or(true);
@@ -947,12 +937,10 @@ pub(crate) async fn create_and_dispatch(
         )
         .into_response());
     }
-    if wire_for(kind, &payload).is_none() {
-        return Err(ApiError::unprocessable(
-            codes::COMMAND_PAYLOAD_INVALID,
-            format!("payload does not match kind `{kind}`"),
-        )
-        .into_response());
+    if let Err(detail) = wire_for_detail(kind, &payload) {
+        return Err(
+            ApiError::unprocessable(codes::COMMAND_PAYLOAD_INVALID, detail).into_response(),
+        );
     }
     let now = DateTime::now();
     let expires_at = DateTime::from_rfc3339(
@@ -1207,13 +1195,10 @@ async fn dispatch_inner(
         None => command.target_ids.clone(),
     };
 
-    let (wire_kind, wire_body) = wire_for(&command.kind, &command.payload).ok_or_else(|| {
-        ApiError::unprocessable(
-            codes::COMMAND_PAYLOAD_INVALID,
-            "payload does not match kind",
-        )
-        .into_response()
-    })?;
+    let (wire_kind, wire_body) =
+        wire_for_detail(&command.kind, &command.payload).map_err(|detail| {
+            ApiError::unprocessable(codes::COMMAND_PAYLOAD_INVALID, detail).into_response()
+        })?;
     // 隔离闸门：隔离的网关**不进下发队列**。卡在「真正入队」这一步而不是 create：
     // create 只是冻结（不碰队列），先冻结、等解除隔离再派发是合理的工作流。
     let gateways = state
@@ -1243,7 +1228,7 @@ async fn dispatch_inner(
     }
     // 调查：中心铸的 `command_id` 在**派发时**注入——它要一路贯通到报告正文与证据库索引。
     // 不放在 create 的 payload 里：幂等重放比较的是 payload，随机 id 会让重试变成冲突。
-    let wire_body = if wire_kind == crate::wparse_proxy::KIND_INVESTIGATE_AGENT {
+    let wire_body = if wire_kind_carries_command_id(wire_kind) {
         Some(inject_command_id(
             wire_body.as_deref().unwrap_or("{}"),
             &command.command_id,
@@ -1263,6 +1248,9 @@ async fn dispatch_inner(
         let min_version = match wire_kind {
             crate::wparse_proxy::KIND_REPORT_AGENTS => Some(REPORT_AGENTS_MIN_GWLINKD),
             crate::wparse_proxy::KIND_INVESTIGATE_AGENT => Some(INVESTIGATE_MIN_GWLINKD),
+            _ if wist_contracts::agent_channel::agent_channel_by_wire_kind(wire_kind).is_some() => {
+                Some(AGENT_CHANNELS_MIN_GWLINKD)
+            }
             _ => None,
         };
         if let Some(min) = min_version {
@@ -2018,6 +2006,7 @@ mod investigate_tests {
             "max_seconds": 120,
             "on_busy": "queue",
         });
+        // 合法参数仍照常透传。
         let (wire_kind, body) = wire_for("gateway.agent-investigate", &payload).expect("wire");
         assert_eq!(wire_kind, crate::wparse_proxy::KIND_INVESTIGATE_AGENT);
         let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
@@ -2033,6 +2022,186 @@ mod investigate_tests {
         let injected = inject_command_id(&body.to_string(), "cmd_abc");
         let injected: Value = serde_json::from_str(&injected).expect("json");
         assert_eq!(injected["command_id"], "cmd_abc");
+    }
+
+    /// `logins` 参数必须透传到网关 wire：不能只搬磁盘参数而在中心侧静默丢掉。
+    #[test]
+    fn investigate_wire_forwards_logins_params() {
+        let payload = json!({
+            "agent_id": "agent-1",
+            "topic": "logins",
+            "since": 1_800_000_000,
+            "limit": 20,
+            "source": "10.0.0.0/24",
+            "on_busy": "queue",
+        });
+        let (wire_kind, body) = wire_for("gateway.agent-investigate", &payload).expect("wire");
+        assert_eq!(wire_kind, crate::wparse_proxy::KIND_INVESTIGATE_AGENT);
+        let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["topic"], "logins");
+        assert_eq!(body["since"], 1_800_000_000);
+        assert_eq!(body["limit"], 20);
+        assert_eq!(body["source"], "10.0.0.0/24");
+        assert_eq!(body["on_busy"], "queue");
+    }
+
+    /// 调查词表只包含 7 个 `EvidenceTable` 题面（`wist-contracts` 注册表）：
+    /// `flow-watch` 已迁出到独立限时观测通道，不再走调查下发。
+    #[test]
+    fn investigate_topics_are_the_seven_evidence_table_topics() {
+        assert_eq!(
+            INVESTIGATE_TOPICS,
+            &[
+                "disk",
+                "load",
+                "accounts",
+                "persistence",
+                "exposure",
+                "logins",
+                "telemetry-health"
+            ]
+        );
+        assert!(!INVESTIGATE_TOPICS.contains(&"flow-watch"));
+    }
+
+    /// `flow-watch` 迁出后：题面不再被接受；若把旧参数塞进调查 payload，D5 要求直接拒绝。
+    #[test]
+    fn investigate_wire_rejects_moved_flow_watch_and_its_params() {
+        assert!(
+            wire_for(
+                "gateway.agent-investigate",
+                &json!({"agent_id": "a", "topic": "flow-watch"}),
+            )
+            .is_none(),
+            "flow-watch 已迁出调查通道"
+        );
+        for (key, payload) in [
+            (
+                "duration_seconds",
+                json!({"agent_id": "a", "topic": "disk", "top": 5, "duration_seconds": 60}),
+            ),
+            (
+                "cidrs",
+                json!({"agent_id": "a", "topic": "disk", "top": 5, "cidrs": ["10.0.0.0/8"]}),
+            ),
+            (
+                "ports",
+                json!({"agent_id": "a", "topic": "disk", "top": 5, "ports": [22]}),
+            ),
+            (
+                "ifname",
+                json!({"agent_id": "a", "topic": "disk", "top": 5, "ifname": "eth0"}),
+            ),
+        ] {
+            let err = wire_for_detail("gateway.agent-investigate", &payload)
+                .expect_err("legacy param must be rejected");
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    /// D5：跨题参数拒绝（`logins` 带磁盘参数；`disk` 带 logins 参数）。
+    #[test]
+    fn investigate_wire_rejects_cross_topic_params() {
+        for payload in [
+            json!({"agent_id": "a", "topic": "logins", "top": 5}),
+            json!({"agent_id": "a", "topic": "disk", "source": "10.0.0.0/24"}),
+            json!({"agent_id": "a", "topic": "load", "top": 5}),
+        ] {
+            let detail = wire_for_detail("gateway.agent-investigate", &payload)
+                .expect_err("cross-topic param must be rejected");
+            assert!(detail.contains("不适用于"), "{detail}");
+        }
+    }
+
+    /// 三条迁出通道：wire 映射保留专属字段，未知/非法 payload 直接拒绝。
+    #[test]
+    fn agent_channel_wire_maps_and_validates() {
+        for spec in wist_contracts::agent_channel::AGENT_CHANNELS {
+            let found = kind_spec(spec.center_kind).expect("channel kind is dispatchable");
+            assert_eq!(found.kind, spec.center_kind);
+            assert!(found.requires_explicit_dispatch);
+            assert_eq!(found.target_type, "gateway");
+        }
+        let (wire, body) = wire_for(AGENT_SELF_CHECK_KIND, &json!({"agent_id": "agent-1"}))
+            .expect("self-check wire");
+        assert_eq!(wire, crate::wparse_proxy::KIND_SELF_CHECK_AGENT);
+        let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["agent_id"], "agent-1");
+        assert!(wire_kind_carries_command_id(wire));
+        assert!(
+            wire_for(
+                AGENT_SELF_CHECK_KIND,
+                &json!({"agent_id": "a", "profile": "x"})
+            )
+            .is_none()
+        );
+
+        let (wire, body) = wire_for(
+            AGENT_WATCH_FLOW_KIND,
+            &json!({
+                "agent_id": "a",
+                "duration_seconds": 60,
+                "cidrs": ["10.0.0.0/8"],
+                "ports": [22],
+                "ifname": "eth0"
+            }),
+        )
+        .expect("watch-flow wire");
+        assert_eq!(wire, crate::wparse_proxy::KIND_WATCH_FLOW_AGENT);
+        let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["duration_seconds"], 60);
+        assert_eq!(body["cidrs"], json!(["10.0.0.0/8"]));
+        assert!(
+            wire_for(
+                AGENT_WATCH_FLOW_KIND,
+                &json!({"agent_id": "a", "duration_seconds": 0})
+            )
+            .is_none()
+        );
+        let detail = wire_for_detail(
+            AGENT_WATCH_FLOW_KIND,
+            &json!({"agent_id": "a", "duration_seconds": 0}),
+        )
+        .expect_err("参数错误应携带细节");
+        assert!(detail.contains("duration_seconds"), "{detail}");
+        assert!(
+            wire_for(
+                AGENT_WATCH_FLOW_KIND,
+                &json!({"agent_id": "a", "duration_seconds": 1801})
+            )
+            .is_none()
+        );
+        assert!(
+            wire_for(
+                AGENT_WATCH_FLOW_KIND,
+                &json!({"agent_id": "a", "ports": [0]})
+            )
+            .is_none()
+        );
+
+        let (wire, body) = wire_for(
+            AGENT_FACT_EXTRACT_KIND,
+            &json!({"agent_id": "a", "fact_kind": "process", "max_entries": 7}),
+        )
+        .expect("fact wire");
+        assert_eq!(wire, crate::wparse_proxy::KIND_FACT_EXTRACT_AGENT);
+        let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["fact_kind"], "process");
+        assert_eq!(body["max_entries"], 7);
+        assert!(
+            wire_for(
+                AGENT_FACT_EXTRACT_KIND,
+                &json!({"agent_id": "a", "fact_kind": "net"})
+            )
+            .is_none()
+        );
+        assert!(
+            wire_for(
+                AGENT_FACT_EXTRACT_KIND,
+                &json!({"agent_id": "a", "fact_kind": "process", "max_entries": 0})
+            )
+            .is_none()
+        );
     }
 
     /// `path` 不开放：带上就不合法（目录名本身就是情报）。

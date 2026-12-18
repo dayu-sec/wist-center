@@ -5,6 +5,22 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.50.0-alpha] - 2026-12-18
+
+### 新增
+
+- 管理面三条迁出通道下发入口（中心铸号 → gwlinkd → 网关）：
+  自检 `…/self-check`、限时观测 `…/watch-flows`、事实抽取 `…/facts/extract`。
+- 开放面移除 `flow-watch` 题面（保留 6 个无参数 `EvidenceTable` 子集，不做兼容映射）；
+  题面枚举与 `on_busy` 闭集从 `wist-contracts` 注册表派生。
+
+### 变更
+
+- 调查收敛到 7 个 `EvidenceTable` 题面；中心管理面支持 `logins` 参数并拒绝跨题参数；
+  旧迁移题面给出迁移提示。
+- `wire_for` 按题面 `params` 透传并校验参数；迁出通道 payload 校验与 `wist-contracts` 共用。
+- 升级依赖 `wist-contracts` 到 0.20。
+
 ## [0.49.0-alpha] - 2026-12-18
 
 ### 新增

@@ -74,6 +74,10 @@ pub const KIND_REPORT_AGENTS: &str = "report-agents";
 ///
 /// `command_id` 由中心铸并透传，要一路贯通到报告正文与证据库索引；gwlinkd 只搬运。
 pub const KIND_INVESTIGATE_AGENT: &str = "investigate-agent";
+/// 命令类型：中心下发的迁出通道命令（gwlinkd 环回 POST 网关 gateway-plane 端点）。
+pub const KIND_SELF_CHECK_AGENT: &str = wist_contracts::agent_channel::SELF_CHECK_WIRE_KIND;
+pub const KIND_WATCH_FLOW_AGENT: &str = wist_contracts::agent_channel::WATCH_FLOW_WIRE_KIND;
+pub const KIND_FACT_EXTRACT_AGENT: &str = wist_contracts::agent_channel::FACT_EXTRACT_WIRE_KIND;
 
 /// 入队失败：队列满（429）与存储错误（500）必须区分。
 #[derive(Debug)]

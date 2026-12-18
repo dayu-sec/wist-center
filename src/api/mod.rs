@@ -12,6 +12,7 @@ use axum::{
     routing::{get, post},
 };
 
+use wist_contracts::agent_channel::{FACT_EXTRACT_SEGMENT, SELF_CHECK_SEGMENT, WATCH_FLOW_SEGMENT};
 use wist_control::ControlCenterTrustBundle;
 
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
 mod admin_auth;
 mod admin_ops;
 /// 中心下发调查：发起 / 任务状态 / 报告正文（`gateway.agent-investigate`）。
+mod agent_channels;
 mod agent_investigations;
 /// Atlas 推送数据快照：内网接收、落文件、读回。
 mod atlas_data;
@@ -657,6 +659,25 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/investigations/{command_id}/content",
             get(agent_investigations::admin_read_investigation_content),
+        )
+        // 管理面：三条迁出通道的下发入口（自检 / 限时观测 / 事实抽取）。
+        .route(
+            &format!(
+                "/api/v1/admin/gateways/{{gateway_id}}/agents/{{agent_id}}/{SELF_CHECK_SEGMENT}"
+            ),
+            post(agent_channels::admin_launch_agent_self_check),
+        )
+        .route(
+            &format!(
+                "/api/v1/admin/gateways/{{gateway_id}}/agents/{{agent_id}}/{WATCH_FLOW_SEGMENT}"
+            ),
+            post(agent_channels::admin_launch_agent_watch_flow),
+        )
+        .route(
+            &format!(
+                "/api/v1/admin/gateways/{{gateway_id}}/agents/{{agent_id}}/{FACT_EXTRACT_SEGMENT}"
+            ),
+            post(agent_channels::admin_launch_agent_fact_extract),
         )
         // 管理面：某 gateway 生命周期转变历史
         .route(

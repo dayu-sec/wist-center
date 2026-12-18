@@ -1085,6 +1085,11 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("https://<开放面地址>");
+    // 题面 / on_busy enum 从同一份词表派生（避免 schema 与下发校验漂移）。
+    let open_topics = super::open_lookup::known_topics();
+    let on_busy_enum = wist_contracts::investigation::INVESTIGATION_ON_BUSY_VALUES;
+    let mut on_busy_or_null: Vec<Value> = on_busy_enum.iter().map(|value| json!(value)).collect();
+    on_busy_or_null.push(Value::Null);
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1478,8 +1483,8 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         },
                         "topic": {
                             "type": "string",
-                            "enum": ["disk", "load", "accounts", "persistence", "exposure", "telemetry-health", "flow-watch"],
-                            "description": "调查题面（闭集）"
+                            "enum": open_topics,
+                            "description": "调查题面（开放面子集，闭集；均为无参数 EvidenceTable 题面）"
                         },
                         "external_ref": {
                             "type": "string",
@@ -1488,34 +1493,9 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         },
                         "on_busy": {
                             "type": "string",
-                            "enum": ["reject", "queue"],
+                            "enum": on_busy_enum,
                             "default": "reject",
                             "description": "同一主机已有未回执调查时的行为：reject 直接 409；queue 排 FIFO 等待（深度由网关固定为 3）"
-                        },
-                        "duration_seconds": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 1800,
-                            "description": "flow-watch：限时观测时长（1..=1800 秒，缺省 600）；仅 topic=flow-watch"
-                        },
-                        "cidrs": {
-                            "type": "array",
-                            "maxItems": 64,
-                            "items": { "type": "string" },
-                            "description": "flow-watch：关注网段（IPv4/IPv6 CIDR，主机位为 0、不重复；缺省 RFC1918 + IPv6 ULA）"
-                        },
-                        "ports": {
-                            "type": "array",
-                            "maxItems": 64,
-                            "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                            "description": "flow-watch：关注端口（1..=65535、不重复；缺省常见横向移动端口）"
-                        },
-                        "ifname": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 15,
-                            "pattern": "^[A-Za-z0-9_.@-]+$",
-                            "description": "flow-watch：限定网卡名（1..=15 字符，不能为 auto；缺省全部物理网卡）"
                         }
                     }
                 },
@@ -1527,7 +1507,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "gateway_id": { "type": "string" },
                         "topic": { "type": "string" },
                         "external_ref": { "type": ["string", "null"] },
-                        "on_busy": { "type": ["string", "null"], "enum": ["reject", "queue", null] },
+                        "on_busy": { "type": ["string", "null"], "enum": &on_busy_or_null },
                         "state": { "type": "string", "description": "中心命令聚合状态（如 queued）" },
                         "target": {
                             "type": "object",
@@ -1548,7 +1528,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "gateway_id": { "type": "string" },
                         "topic": { "type": "string" },
                         "external_ref": { "type": ["string", "null"] },
-                        "on_busy": { "type": ["string", "null"], "enum": ["reject", "queue", null] },
+                        "on_busy": { "type": ["string", "null"], "enum": &on_busy_or_null },
                         "state": { "type": "string", "enum": ["validated"] },
                         "target": {
                             "type": "object",
@@ -1567,7 +1547,7 @@ pub(super) fn openapi_document(base_url: Option<&str>) -> Value {
                         "gateway_id": { "type": "string" },
                         "topic": { "type": "string" },
                         "external_ref": { "type": ["string", "null"] },
-                        "on_busy": { "type": ["string", "null"], "enum": ["reject", "queue", null] },
+                        "on_busy": { "type": ["string", "null"], "enum": &on_busy_or_null },
                         "state": { "type": "string" },
                         "requested_at": { "type": "string", "format": "date-time" },
                         "dispatched_at": { "type": ["string", "null"], "format": "date-time" },
@@ -1702,17 +1682,7 @@ mod tests {
         let properties = request["properties"].as_object().expect("properties");
         assert_eq!(
             properties.keys().cloned().collect::<Vec<_>>(),
-            vec![
-                "cidrs",
-                "customer_id",
-                "duration_seconds",
-                "external_ref",
-                "host_ip",
-                "ifname",
-                "on_busy",
-                "ports",
-                "topic"
-            ]
+            vec!["customer_id", "external_ref", "host_ip", "on_busy", "topic"]
         );
         // 旧设计的两层包装与题面参数都不该再出现。
         assert!(

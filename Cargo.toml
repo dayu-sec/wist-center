@@ -3,7 +3,7 @@
 
 [package]
 name = "wist-center"
-version = "0.49.0" #@gxl:set(version)
+version = "0.50.0" #@gxl:set(version)
 edition = "2024"
 
 [dependencies]
@@ -21,6 +21,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "que
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "tls-none", "chrono"] }
 # 0.26：调查运行态与配额契约（见 docs/design/center/investigation-center-relay.md）。
 wist-control = "0.26"
+# 调查题面注册表（单一真源）：开放面 `TOPIC_SPECS` / capabilities 平台矩阵从它派生。
+wist-contracts = "0.20"
 wist-error =  "0.2"
 # 规范指标名 / label 键 / 单位换算的唯一来源（与 agentd、gateway 共用，避免两侧各写字符串漂移）。
 # 本地联调切 path：

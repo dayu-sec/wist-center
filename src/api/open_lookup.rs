@@ -23,69 +23,27 @@ use super::{
     open_auth::require_investigation_credential, rate_limit,
 };
 
-/// 全局调查题面（与 agentd `TOPICS` / 网关 `[investigations] allowed_topics` 同一闭集）。
+/// 开放面与下发/校验共用的调查题面：**从 `wist-contracts` 注册表派生**，不再手写第二份名单。
 ///
-/// 只放**题面本身的说明**；具体能跑哪些要看 agent 自报能力与网关 grant（见 `/investigation-grants`）。
-struct TopicSpec {
-    id: &'static str,
-    label: &'static str,
-    summary: &'static str,
-    platforms: &'static [&'static str],
-}
+/// 开放面是调查通道的有意子集：按 id 排除不开放的题面（`logins` 保留给管理面；
+/// `flow-watch` 已迁出注册表，不在这里）。
+const OPEN_EXCLUDED_TOPICS: &[&str] = &["logins"];
 
-const TOPIC_SPECS: &[TopicSpec] = &[
-    TopicSpec {
-        id: "disk",
-        label: "磁盘",
-        summary: "哪些文件 / 目录占空间、文件系统是否快满",
-        platforms: &["linux", "macos"],
-    },
-    TopicSpec {
-        id: "load",
-        label: "负载",
-        summary: "谁在吃 CPU / 内存 / IO",
-        platforms: &["linux", "macos"],
-    },
-    TopicSpec {
-        id: "accounts",
-        label: "账号与授权",
-        summary: "谁能登录本机、谁能提权（Linux）",
-        platforms: &["linux"],
-    },
-    TopicSpec {
-        id: "persistence",
-        label: "持久化",
-        summary: "重启后还有什么会自己跑起来（Linux）",
-        platforms: &["linux"],
-    },
-    TopicSpec {
-        id: "exposure",
-        label: "暴露面",
-        summary: "谁在监听、绑在哪个地址（只出证据，不做安全判定；Linux）",
-        platforms: &["linux"],
-    },
-    TopicSpec {
-        id: "telemetry-health",
-        label: "遥测健康",
-        summary: "配好的安全日志源还活着吗（“我们瞎了多久”）",
-        platforms: &["linux", "macos"],
-    },
-    TopicSpec {
-        id: "flow-watch",
-        label: "限时流量观测",
-        summary: "按网段/端口在一段时间内采集内网会话，到期自动停止（WatchFlow）",
-        platforms: &["linux"],
-    },
-];
+fn open_topic_specs()
+-> impl Iterator<Item = &'static wist_contracts::investigation::InvestigationTopicSpec> {
+    wist_contracts::investigation::INVESTIGATION_TOPICS
+        .iter()
+        .filter(|spec| !OPEN_EXCLUDED_TOPICS.contains(&spec.id))
+}
 
 /// 题面 id 是否在闭集里（下发接口用同一个词表）。
 pub(super) fn is_known_topic(topic: &str) -> bool {
-    TOPIC_SPECS.iter().any(|spec| spec.id == topic)
+    open_topic_specs().any(|spec| spec.id == topic)
 }
 
 /// 题面 id 列表（错误信息里列出可选值）。
 pub(super) fn known_topics() -> Vec<&'static str> {
-    TOPIC_SPECS.iter().map(|spec| spec.id).collect()
+    open_topic_specs().map(|spec| spec.id).collect()
 }
 
 /// `GET /api/v1/open/capabilities`
@@ -101,12 +59,11 @@ pub async fn open_capabilities(
     if let Err(response) = require_investigation_credential(&state, &headers, &client_key) {
         return response;
     }
-    let topics: Vec<Value> = TOPIC_SPECS
-        .iter()
+    let topics: Vec<Value> = open_topic_specs()
         .map(|topic| {
             json!({
                 "id": topic.id,
-                "label": topic.label,
+                "label": topic.title,
                 "summary": topic.summary,
                 "platforms": topic.platforms,
             })
@@ -602,7 +559,7 @@ mod tests {
 
     #[test]
     fn topic_catalog_is_the_closed_set() {
-        let ids: Vec<&str> = TOPIC_SPECS.iter().map(|spec| spec.id).collect();
+        let ids: Vec<&str> = known_topics();
         assert_eq!(
             ids,
             vec![
@@ -611,23 +568,30 @@ mod tests {
                 "accounts",
                 "persistence",
                 "exposure",
-                "telemetry-health",
-                "flow-watch"
+                "telemetry-health"
             ]
         );
         assert!(is_known_topic("disk"));
+        assert!(!is_known_topic("flow-watch"));
         assert!(!is_known_topic("memory"));
     }
 
-    /// capabilities 对外广告的题面必须与下发校验用的是同一份词表：
-    /// 两份拷贝一旦漂移，会出现「页面能选、下发 422」或反过来。
+    /// 开放面是下发词表的**子集**：capabilities 广告的题面必须都能被下发校验接受；
+    /// 不在子集里的题面（`logins` / `flow-watch` …）不能通过开放面下发。
     #[test]
-    fn topic_catalog_matches_the_dispatch_vocabulary() {
-        let mut advertised = known_topics();
-        let mut dispatch = crate::api::commands::INVESTIGATE_TOPICS.to_vec();
-        advertised.sort_unstable();
-        dispatch.sort_unstable();
-        assert_eq!(advertised, dispatch, "capabilities 与下发词表漂移了");
+    fn topic_catalog_is_a_subset_of_the_dispatch_vocabulary() {
+        let advertised = known_topics();
+        let dispatch = crate::api::commands::INVESTIGATE_TOPICS;
+        for topic in &advertised {
+            assert!(
+                dispatch.contains(topic),
+                "开放面广告的题面 {topic:?} 不在下发词表里"
+            );
+        }
+        assert!(
+            advertised.len() < dispatch.len(),
+            "开放面应当是有意收窄的子集"
+        );
     }
 
     /// 空白筛选值是错误，不是「不过滤」：否则 `?customer_id=` 会静默退化成全量查询。

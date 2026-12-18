@@ -3,9 +3,9 @@
 //! ## 契约形状（刻意只有一个）
 //!
 //! 寻址只有一种：`customer_id + host_ip`，三个业务字段全部必填。
-//! 没有 `target` 包装、没有二选一；题面参数可选且全部显式等价于 `flow-watch` 的
-//! 时限/关注范围（`duration_seconds` / `cidrs` / `ports` / `ifname`），
-//! 能通过 schema 的报文就是能执行的报文。
+//! 没有 `target` 包装、没有二选一；开放题面是调查通道的**有意子集**（6 个无参数
+//! `EvidenceTable` 题面），能通过 schema 的报文就是能执行的报文。
+//! `flow-watch`（限时观测）与 `logins` 不开放：前者走独立观测通道，后者按管理面需要再定。
 //! 按 `agent_id` 下发是内部动作，走管理面路径参数
 //! （`POST /api/v1/admin/gateways/{gw}/agents/{agent}/investigations`）。
 //!
@@ -34,7 +34,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::net::IpAddr;
 use wist_control::types::DateTime;
 
 use super::{
@@ -54,16 +53,8 @@ use super::{
 
 /// 指令种类（与管理面 / 网关同一字符串）。
 const INVESTIGATE_KIND: &str = "gateway.agent-investigate";
-/// 限时观测题面（参数校验只在它上面生效）。
-const TOPIC_FLOW_WATCH: &str = "flow-watch";
 /// `external_ref` 的上限：它只进中心审计 / 回显，不随 wire 下发。
 const MAX_EXTERNAL_REF_CHARS: usize = 200;
-/// 与 `wist-contracts::watch_flow_rule` 保持一致的范围 / 数量上限。
-const FLOW_WATCH_MIN_SECONDS: u64 = 1;
-const FLOW_WATCH_MAX_SECONDS: u64 = 1800;
-const MAX_FLOW_WATCH_CIDRS: usize = 64;
-const MAX_FLOW_WATCH_PORTS: usize = 64;
-const FLOW_WATCH_IFNAME_MAX_LEN: usize = 15;
 
 // ── 请求 / 响应 ──────────────────────────────────────────────────────────
 
@@ -86,18 +77,6 @@ pub struct OpenLaunchInvestigationRequest {
     /// 在飞时怎么办：缺省 / `reject` 直接拒绝；`queue` 排 FIFO 等待。
     #[serde(default)]
     pub on_busy: Option<String>,
-    /// `flow-watch`：观测时长（秒，1..=1800；缺省 600）。
-    #[serde(default)]
-    pub duration_seconds: Option<u64>,
-    /// `flow-watch`：关注网段。
-    #[serde(default)]
-    pub cidrs: Option<Vec<String>>,
-    /// `flow-watch`：关注端口。
-    #[serde(default)]
-    pub ports: Option<Vec<u16>>,
-    /// `flow-watch`：限定网卡名。
-    #[serde(default)]
-    pub ifname: Option<String>,
 }
 
 /// `POST /api/v1/open/investigations?dry_run=true`
@@ -108,130 +87,6 @@ pub struct OpenLaunchInvestigationRequest {
 pub(super) struct OpenLaunchQuery {
     #[serde(default)]
     dry_run: bool,
-}
-
-/// 校验 `flow-watch` 的时限 / 网段 / 端口 / 网卡参数（与网关、agentd 同一口径）。
-///
-/// 非 `flow-watch` 题面不接受这些字段：静默忽略等于让调用方以为参数生效了。
-fn validate_flow_watch_params(
-    topic: &str,
-    request: &OpenLaunchInvestigationRequest,
-) -> Result<(), String> {
-    let has_flow_params = request.duration_seconds.is_some()
-        || request.cidrs.is_some()
-        || request.ports.is_some()
-        || request.ifname.is_some();
-    if topic != TOPIC_FLOW_WATCH {
-        if has_flow_params {
-            return Err(
-                "duration_seconds/cidrs/ports/ifname are only valid with topic \"flow-watch\""
-                    .to_string(),
-            );
-        }
-        return Ok(());
-    }
-    if let Some(duration) = request.duration_seconds
-        && !(FLOW_WATCH_MIN_SECONDS..=FLOW_WATCH_MAX_SECONDS).contains(&duration)
-    {
-        return Err(format!(
-            "duration_seconds must be in {FLOW_WATCH_MIN_SECONDS}..={FLOW_WATCH_MAX_SECONDS}"
-        ));
-    }
-    if let Some(cidrs) = request.cidrs.as_deref() {
-        if cidrs.len() > MAX_FLOW_WATCH_CIDRS {
-            return Err(format!(
-                "cidrs accepts at most {MAX_FLOW_WATCH_CIDRS} items"
-            ));
-        }
-        let mut seen: Vec<(IpAddr, u8)> = Vec::with_capacity(cidrs.len());
-        for raw in cidrs {
-            let value = raw.trim();
-            if value.is_empty() {
-                return Err("cidrs must not contain blank items".to_string());
-            }
-            let parsed = parse_flow_watch_cidr(value)
-                .map_err(|reason| format!("invalid cidr {value:?}: {reason}"))?;
-            if seen.contains(&parsed) {
-                return Err(format!("duplicate cidr {value:?}"));
-            }
-            seen.push(parsed);
-        }
-    }
-    if let Some(ports) = request.ports.as_deref() {
-        if ports.len() > MAX_FLOW_WATCH_PORTS {
-            return Err(format!(
-                "ports accepts at most {MAX_FLOW_WATCH_PORTS} items"
-            ));
-        }
-        let mut seen: Vec<u16> = Vec::with_capacity(ports.len());
-        for &port in ports {
-            if port == 0 {
-                return Err("ports must be in 1..=65535".to_string());
-            }
-            if seen.contains(&port) {
-                return Err(format!("duplicate port {port}"));
-            }
-            seen.push(port);
-        }
-    }
-    if let Some(ifname) = request.ifname.as_deref() {
-        let value = ifname.trim();
-        if value.is_empty() {
-            return Err("ifname must not be blank".to_string());
-        }
-        if value.len() > FLOW_WATCH_IFNAME_MAX_LEN
-            || value.eq_ignore_ascii_case("auto")
-            || !value
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '@'))
-        {
-            return Err(
-                "ifname must be 1..=15 chars of ASCII alphanumerics, `_`, `-`, `.`, `@` (not `auto`)"
-                    .to_string(),
-            );
-        }
-    }
-    Ok(())
-}
-
-/// 解析一个 CIDR：必须带显式前缀、前缀合法、主机位为 0（与契约 `parse_watch_flow_target` 同口径）。
-fn parse_flow_watch_cidr(value: &str) -> Result<(IpAddr, u8), &'static str> {
-    let Some((addr_text, prefix_text)) = value.split_once('/') else {
-        return Err("needs an IPv4/IPv6 CIDR with an explicit prefix (e.g. 10.0.0.0/8)");
-    };
-    let addr: IpAddr = addr_text.parse().map_err(|_| "not an IPv4/IPv6 address")?;
-    let prefix_len: u8 = prefix_text
-        .parse()
-        .map_err(|_| "prefix must be an integer")?;
-    match addr {
-        IpAddr::V4(v4) => {
-            if prefix_len > 32 {
-                return Err("IPv4 prefix must be 0..=32");
-            }
-            let mask = if prefix_len == 0 {
-                0
-            } else {
-                u32::MAX << (32 - u32::from(prefix_len))
-            };
-            if u32::from(v4) & !mask != 0 {
-                return Err("CIDR has host bits set; write the network address");
-            }
-        }
-        IpAddr::V6(v6) => {
-            if prefix_len > 128 {
-                return Err("IPv6 prefix must be 0..=128");
-            }
-            let mask = if prefix_len == 0 {
-                0
-            } else {
-                u128::MAX << (128 - u32::from(prefix_len))
-            };
-            if u128::from(v6) & !mask != 0 {
-                return Err("CIDR has host bits set; write the network address");
-            }
-        }
-    }
-    Ok((addr, prefix_len))
 }
 
 #[derive(Debug, Serialize)]
@@ -325,10 +180,6 @@ pub async fn open_launch_investigation(
         )
         .into_response();
     }
-    if let Err(message) = validate_flow_watch_params(topic, &request) {
-        return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
-    }
-
     // 寻址只有一种：`customer_id + host_ip`；客户绑定、IP 匹配与唯一性在 resolver 里判。
     let agent = match resolve_launch_agent(&state, &request.customer_id, &request.host_ip).await {
         Ok(agent) => agent,
@@ -388,41 +239,6 @@ pub async fn open_launch_investigation(
     }
     if let Some(value) = on_busy {
         payload.insert("on_busy".to_string(), Value::String(value.to_string()));
-    }
-    for (key, value) in [
-        (
-            "duration_seconds",
-            request.duration_seconds.map(Value::from),
-        ),
-        (
-            "cidrs",
-            request.cidrs.as_ref().map(|values| {
-                serde_json::json!(
-                    values
-                        .iter()
-                        .map(|value| value.trim().to_string())
-                        .collect::<Vec<_>>()
-                )
-            }),
-        ),
-        (
-            "ports",
-            request
-                .ports
-                .as_ref()
-                .map(|values| serde_json::json!(values)),
-        ),
-        (
-            "ifname",
-            request
-                .ifname
-                .as_ref()
-                .map(|value| Value::String(value.trim().to_string())),
-        ),
-    ] {
-        if let Some(value) = value {
-            payload.insert(key.to_string(), value);
-        }
     }
 
     match create_and_dispatch_idempotent(
@@ -1052,76 +868,50 @@ mod tests {
         assert_eq!(response["error"]["code"], "command_payload_invalid");
     }
 
-    /// dry_run 必须把 `flow-watch` 的时限 / 网段 / 端口 / 网卡参数提前校验掉；
-    /// 合法参数通过，非法参数一律 400，不能拖到网关/agentd 才失败。
+    /// `flow-watch` 已迁出调查通道：开放面不再接受该题面与对应参数（不做兼容映射）。
     #[tokio::test]
-    async fn dry_run_validates_flow_watch_parameters() {
+    async fn flow_watch_is_no_longer_an_open_topic() {
         let state = test_state(verifier_with("wcr_open", &["agent-1"]));
         seed_agent(&state).await;
-        let valid = json!({
-            "customer_id": "cust-a",
-            "host_ip": "192.168.1.5",
-            "topic": "flow-watch",
-            "duration_seconds": 600,
-            "cidrs": ["10.0.0.0/8", "fd00::/8"],
-            "ports": [22, 3389],
-            "ifname": "eth0"
-        });
         let (status, response) = send(
             &state,
             Some("wcr_open"),
-            Some("flow-ok"),
+            Some("flow-topic"),
             "POST",
-            "/api/v1/open/investigations?dry_run=true",
-            &valid.to_string(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
-        assert_eq!(response["dry_run"], true);
-        assert_eq!(response["topic"], "flow-watch");
-
-        let cases: Vec<(&str, Value)> = vec![
-            ("duration-zero", json!({"duration_seconds": 0})),
-            ("duration-too-long", json!({"duration_seconds": 1801})),
-            ("cidr-no-prefix", json!({"cidrs": ["10.0.0.1"]})),
-            ("cidr-host-bits", json!({"cidrs": ["10.0.0.1/8"]})),
-            ("cidr-bad-address", json!({"cidrs": ["not-a-cidr/8"]})),
-            ("cidr-bad-prefix", json!({"cidrs": ["10.0.0.0/33"]})),
-            ("cidr-blank", json!({"cidrs": ["  "]})),
-            (
-                "cidr-duplicate",
-                json!({"cidrs": ["10.0.0.0/8", "10.0.0.0/8"]}),
-            ),
-            (
-                "cidr-too-many",
-                json!({
-                    "cidrs": (0..65).map(|index| format!("10.{index}.0.0/16")).collect::<Vec<_>>()
-                }),
-            ),
-            ("port-zero", json!({"ports": [0]})),
-            ("port-duplicate", json!({"ports": [22, 22]})),
-            (
-                "port-too-many",
-                json!({"ports": (1..=65).collect::<Vec<_>>()}),
-            ),
-            ("ifname-blank", json!({"ifname": "  "})),
-            ("ifname-auto", json!({"ifname": "AUTO"})),
-            ("ifname-too-long", json!({"ifname": "abcdefghijklmnop"})),
-            ("ifname-bad-char", json!({"ifname": "eth0/1"})),
-        ];
-        for (index, (label, extra)) in cases.into_iter().enumerate() {
-            let mut payload = json!({
+            BASE,
+            &json!({
                 "customer_id": "cust-a",
                 "host_ip": "192.168.1.5",
                 "topic": "flow-watch"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "command_payload_invalid");
+
+        // 旧的 flow-watch 参数已从请求体移除（`deny_unknown_fields`）：一律 422。
+        for (index, extra) in [
+            json!({"duration_seconds": 60}),
+            json!({"cidrs": ["10.0.0.0/8"]}),
+            json!({"ports": [22]}),
+            json!({"ifname": "eth0"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut payload = json!({
+                "customer_id": "cust-a",
+                "host_ip": "192.168.1.5",
+                "topic": "disk"
             });
             if let Value::Object(map) = extra {
                 for (key, value) in map {
                     payload[key] = value;
                 }
             }
-            let key = format!("flow-bad-{index}");
-            let (status, response) = send(
+            let key = format!("flow-param-{index}");
+            let (status, body) = send(
                 &state,
                 Some("wcr_open"),
                 Some(&key),
@@ -1130,50 +920,8 @@ mod tests {
                 &payload.to_string(),
             )
             .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
-            assert_eq!(
-                response["error"]["code"], "command_payload_invalid",
-                "{label}: {response}"
-            );
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         }
-
-        // 非 flow-watch 题面带这些参数不是「被忽略」，而是明确报错。
-        let misplaced = json!({
-            "customer_id": "cust-a",
-            "host_ip": "192.168.1.5",
-            "topic": "disk",
-            "duration_seconds": 60
-        });
-        let (status, response) = send(
-            &state,
-            Some("wcr_open"),
-            Some("flow-misplaced"),
-            "POST",
-            "/api/v1/open/investigations?dry_run=true",
-            &misplaced.to_string(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-        assert_eq!(response["error"]["code"], "command_payload_invalid");
-
-        // 真实下发路径同口径：非法参数同样 400（不会走到队列不可用的 503）。
-        let invalid = json!({
-            "customer_id": "cust-a",
-            "host_ip": "192.168.1.5",
-            "topic": "flow-watch",
-            "cidrs": ["10.0.0.1/8"]
-        });
-        let (status, response) = send(
-            &state,
-            Some("wcr_open"),
-            Some("flow-real-bad"),
-            "POST",
-            BASE,
-            &invalid.to_string(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-        assert_eq!(response["error"]["code"], "command_payload_invalid");
     }
 
     /// dry_run 不是「免校验」：寻址不存在仍然要 404。
@@ -1254,6 +1002,20 @@ mod tests {
             "POST",
             BASE,
             &json!({"customer_id": "cust-a", "host_ip": "192.168.1.5", "topic": "memory"})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "command_payload_invalid");
+
+        // 开放面子集不包含 logins（保留给管理面）。
+        let (status, body) = send(
+            &state,
+            Some("wcr_open"),
+            Some("k-logins"),
+            "POST",
+            BASE,
+            &json!({"customer_id": "cust-a", "host_ip": "192.168.1.5", "topic": "logins"})
                 .to_string(),
         )
         .await;
@@ -1613,8 +1375,7 @@ mod tests {
                 "accounts",
                 "persistence",
                 "exposure",
-                "telemetry-health",
-                "flow-watch"
+                "telemetry-health"
             ]
         );
         // 题面参数不开放，capabilities 里也不该出现 parameters（否则是误导）。

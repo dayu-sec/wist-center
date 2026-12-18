@@ -56,6 +56,10 @@ const INVESTIGATE_KIND: &str = "gateway.agent-investigate";
 
 /// 发起一次调查。**不接受 `path`**（`deny_unknown_fields` 会把带 `path` 的请求打成 400）：
 /// 扫描根由题目在客户机上自己挑 —— 目录名本身就是情报。
+///
+/// 参数按题面 `params` 元数据透传（`disk`：`top/min_size/depth/max_seconds`；
+/// `logins`：`since/limit/source`），最终由
+/// [`wist_contracts::investigation::normalize_center_investigation_payload`] 过滤与校验。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchInvestigationRequest {
@@ -68,24 +72,53 @@ pub struct LaunchInvestigationRequest {
     pub depth: Option<u32>,
     #[serde(default)]
     pub max_seconds: Option<u64>,
+    /// `logins`：只看该 unix 秒（含）之后的事件。
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// `logins`：每节最多返回多少条（网关与 agentd 会夹紧到同一上界）。
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// `logins`：只看命中的来源（IP 或 CIDR）。
+    #[serde(default)]
+    pub source: Option<String>,
     /// 为什么查（审计与页面回显）；可省。
     #[serde(default)]
     pub reason: Option<String>,
     /// 在飞时怎么办：缺省 / `reject` 直接拒绝；`queue` 排 FIFO 等待。
     #[serde(default)]
     pub on_busy: Option<String>,
-    /// `flow-watch`：观测时长（秒；网关夹紧）。
-    #[serde(default)]
-    pub duration_seconds: Option<u64>,
-    /// `flow-watch`：关注网段。
-    #[serde(default)]
-    pub cidrs: Option<Vec<String>>,
-    /// `flow-watch`：关注端口。
-    #[serde(default)]
-    pub ports: Option<Vec<u16>>,
-    /// `flow-watch`：限定网卡名。
-    #[serde(default)]
-    pub ifname: Option<String>,
+}
+
+/// 把管理面请求无损搬运成中心命令 payload（带 `agent_id`）。
+///
+/// 按题面过滤/校验在 wire 层（`normalize_center_investigation_payload`）统一做，
+/// 这里避免手写白名单再漏掉某个题面的参数。
+fn launch_payload(
+    agent_id: &str,
+    topic: &str,
+    request: &LaunchInvestigationRequest,
+    on_busy: Option<&str>,
+) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("agent_id".to_string(), Value::String(agent_id.to_string()));
+    payload.insert("topic".to_string(), Value::String(topic.to_string()));
+    for (key, value) in [
+        ("top", request.top.map(Value::from)),
+        ("min_size", request.min_size.map(Value::from)),
+        ("depth", request.depth.map(Value::from)),
+        ("max_seconds", request.max_seconds.map(Value::from)),
+        ("since", request.since.map(Value::from)),
+        ("limit", request.limit.map(Value::from)),
+        ("source", request.source.as_deref().map(Value::from)),
+    ] {
+        if let Some(value) = value {
+            payload.insert(key.to_string(), value);
+        }
+    }
+    if let Some(value) = on_busy {
+        payload.insert("on_busy".to_string(), Value::String(value.to_string()));
+    }
+    Value::Object(payload)
 }
 
 #[derive(Debug, Serialize)]
@@ -168,7 +201,7 @@ pub async fn admin_launch_agent_investigation(
     client: PeerConnectInfo,
     headers: HeaderMap,
     Path((gateway_id, agent_id)): Path<(String, String)>,
-    ApiJson(request): ApiJson<LaunchInvestigationRequest>,
+    ApiJson(mut request): ApiJson<LaunchInvestigationRequest>,
 ) -> Response {
     let client_key = rate_limit::client_key(client);
     if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
@@ -221,53 +254,22 @@ pub async fn admin_launch_agent_investigation(
             return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
         }
     };
-    // payload 只留「查什么」：`path` 不在词表里（见上方文档）。
-    let mut payload = serde_json::Map::new();
-    payload.insert("agent_id".to_string(), Value::String(agent_id.clone()));
-    payload.insert("topic".to_string(), Value::String(topic.to_string()));
-    for (key, value) in [
-        ("top", request.top.map(Value::from)),
-        ("min_size", request.min_size.map(Value::from)),
-        ("depth", request.depth.map(Value::from)),
-        ("max_seconds", request.max_seconds.map(Value::from)),
-        (
-            "duration_seconds",
-            request.duration_seconds.map(Value::from),
-        ),
-        (
-            "cidrs",
-            request
-                .cidrs
-                .as_ref()
-                .map(|values| serde_json::json!(values)),
-        ),
-        (
-            "ports",
-            request
-                .ports
-                .as_ref()
-                .map(|values| serde_json::json!(values)),
-        ),
-        (
-            "ifname",
-            request
-                .ifname
-                .as_ref()
-                .map(|value| Value::String(value.clone())),
-        ),
-    ] {
-        if let Some(value) = value {
-            payload.insert(key.to_string(), value);
+    if let Some(raw) = request.source.as_deref() {
+        match wist_contracts::investigation::normalize_investigation_source(raw) {
+            Ok(normalized) => request.source = Some(normalized),
+            Err(message) => {
+                return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message)
+                    .into_response();
+            }
         }
     }
-    if let Some(value) = on_busy {
-        payload.insert("on_busy".to_string(), Value::String(value.to_string()));
-    }
+    // payload 只留「查什么」：`path` 不在词表里（见上方文档）。
+    let payload = launch_payload(&agent_id, topic, &request, on_busy.as_deref());
     match create_and_dispatch(
         &state,
         INVESTIGATE_KIND,
         vec![gateway_id.clone()],
-        Value::Object(payload),
+        payload,
         request.reason.filter(|value| !value.trim().is_empty()),
         Some("admin".to_string()),
     )
@@ -721,6 +723,7 @@ mod tests {
     use wist_control::types::DateTime;
 
     use super::super::{ApiState, router_for};
+    use super::INVESTIGATE_KIND;
 
     fn test_state() -> ApiState {
         let path = std::env::temp_dir().join(format!(
@@ -890,6 +893,91 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    /// `logins` 的参数必须经管理面完整进入命令 payload：
+    /// 不能再被一份手写的字段白名单静默丢掉。
+    #[tokio::test]
+    async fn launch_forwards_logins_params_to_the_command_payload() {
+        let state = test_state();
+        seed_agent(&state).await;
+        let (status, body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({
+                "topic": "logins",
+                "since": 1_800_000_000,
+                "limit": 20,
+                "source": " 10.0.0.0/24 ",
+            })
+            .to_string(),
+        )
+        .await;
+        // 测试环境未启用命令队列：校验与落库完成后在 dispatch 阶段回 503。
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        let commands = state
+            .store
+            .list_commands(None, Some(INVESTIGATE_KIND), 10)
+            .await
+            .expect("list commands");
+        let command = commands.first().expect("command persisted before dispatch");
+        assert_eq!(command.payload["topic"], "logins");
+        assert_eq!(command.payload["since"], 1_800_000_000);
+        assert_eq!(command.payload["limit"], 20);
+        assert_eq!(command.payload["source"], "10.0.0.0/24");
+
+        let wire =
+            wist_contracts::investigation::normalize_center_investigation_payload(&command.payload)
+                .expect("center payload normalizes to wire");
+        assert_eq!(wire["since"], 1_800_000_000);
+        assert_eq!(wire["limit"], 20);
+        assert_eq!(wire["source"], "10.0.0.0/24");
+    }
+
+    /// 非法 `source` 在中心管理面直接拒（400），不得写入命令队列。
+    #[tokio::test]
+    async fn launch_rejects_invalid_logins_source() {
+        let state = test_state();
+        seed_agent(&state).await;
+        let (status, body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "logins", "source": "bad"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "command_payload_invalid");
+        let commands = state
+            .store
+            .list_commands(None, Some(INVESTIGATE_KIND), 10)
+            .await
+            .expect("list commands");
+        assert!(commands.is_empty(), "非法请求不应落库");
+    }
+
+    /// D5：跨题参数在中心管理面直接拒（422），不得写入命令队列。
+    #[tokio::test]
+    async fn launch_rejects_cross_topic_params() {
+        let state = test_state();
+        seed_agent(&state).await;
+        let (status, body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "logins", "top": 5}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "command_payload_invalid");
+        let commands = state
+            .store
+            .list_commands(None, Some(INVESTIGATE_KIND), 10)
+            .await
+            .expect("list commands");
+        assert!(commands.is_empty(), "跨题参数不应落库");
     }
 
     /// 没上报过的 Agent 一律 404（中心不猜目标）。
