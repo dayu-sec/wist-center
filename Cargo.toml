@@ -34,13 +34,13 @@ wist-shared = "0.2"
 # 已发布到 crates.io（CI 发版）。本地联调可临时切 path：
 #wist-auth = { path = "../wist-auth" }
 # 0.3：授权记录签名契约。
-wist-auth = { path = "../wist-auth", features = ["credential"] }
+wist-auth = { version = "0.4", features = ["credential"] }
 
 # 程序访问凭据的**验证方**运行时：接收 wist-cred 经 mTLS 推来的摘要，本地验 token。
 # 与 wist-cred 的 `[push]` 契约同源；只依赖 wist-auth 0.2，与上面的版本必须一致。
 # 本地联调可临时切 path：
 # 0.2：授权记录验签（收到时 + 加载时）。
-wist-cred-peer = { path = "../wist-cred-peer" }
+wist-cred-peer = "0.6"
 # 凭据 listener 的 mTLS 握手（与 wist-cred-peer / wist-gwlinkd 同一份实现）：
 # 启动期就把证书读进来建好 `ServerConfig`，材料有问题直接拒绝启动。
 wist-pki = "0.1.2"

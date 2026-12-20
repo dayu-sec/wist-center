@@ -4261,7 +4261,9 @@ dependencies = [
 
 [[package]]
 name = "wist-auth"
-version = "0.3.0"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525f6e4bf5f6d5b5201710a85464b94c94f6209042085bb14cee0d480c935cf9"
 dependencies = [
  "chrono",
  "http 1.5.0",
@@ -4368,7 +4370,9 @@ dependencies = [
 
 [[package]]
 name = "wist-cred-peer"
-version = "0.5.0"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "019ad233912d8f737ee7aa623ce1237f29857add52d6d99e2ee79b0186efe0c9"
 dependencies = [
  "anyhow",
  "axum",
