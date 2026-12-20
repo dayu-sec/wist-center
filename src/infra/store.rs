@@ -4450,11 +4450,15 @@ mod tests {
                 status: "active".to_string(),
                 plan_version: 2,
                 acknowledged_version: Some(2),
-                collection_status: Some("ok".to_string()),
-                collection_detail: None,
                 collection_prerequisites: None,
                 collection_result: None,
                 collection_reasons: None,
+                collection_targets: Some(vec![wist_control::AgentCollectionTarget {
+                    target_ref: "postgres:127.0.0.1:55432".to_string(),
+                    resource_ref: "host".to_string(),
+                    status: "failed".to_string(),
+                    last_error: Some("permission denied".to_string()),
+                }]),
                 inputs: vec![wist_control::AgentDataSource {
                     kind: "MetricInterval".to_string(),
                     target: "15s".to_string(),
@@ -4490,6 +4494,13 @@ mod tests {
         let stored = agents[0].data_manifest.as_ref().expect("manifest");
         assert_eq!(stored.collection[0].family, "HostMetrics");
         assert_eq!(stored.collection[0].inputs[0].kind, "MetricInterval");
+        let targets = stored.collection[0]
+            .collection_targets
+            .as_ref()
+            .expect("collection_targets");
+        assert_eq!(targets[0].target_ref, "postgres:127.0.0.1:55432");
+        assert_eq!(targets[0].status, "failed");
+        assert_eq!(targets[0].last_error.as_deref(), Some("permission denied"));
 
         // 旧 / 降级生产者不带清单（`None`）：不得把上一次可信值擦掉（与 local_work 同口径）。
         let mut without_manifest = agent;
@@ -4615,11 +4626,15 @@ mod tests {
                 status: "active".to_string(),
                 plan_version: 2,
                 acknowledged_version: Some(2),
-                collection_status: Some("ok".to_string()),
-                collection_detail: None,
                 collection_prerequisites: None,
                 collection_result: None,
                 collection_reasons: None,
+                collection_targets: Some(vec![wist_control::AgentCollectionTarget {
+                    target_ref: "postgres:127.0.0.1:55432".to_string(),
+                    resource_ref: "host".to_string(),
+                    status: "succeeded".to_string(),
+                    last_error: None,
+                }]),
                 inputs: vec![wist_control::AgentDataSource {
                     kind: "MetricInterval".to_string(),
                     target: "15s".to_string(),
@@ -4659,6 +4674,14 @@ mod tests {
         let stored = agents[0].data_manifest.as_ref().expect("manifest");
         assert_eq!(stored.collection[0].family, "HostMetrics");
         assert_eq!(stored.collection[0].inputs[0].target, "15s");
+        assert_eq!(
+            stored.collection[0]
+                .collection_targets
+                .as_ref()
+                .expect("targets")[0]
+                .status,
+            "succeeded"
+        );
 
         // 旧 / 降级生产者不带清单（NULL）：COALESCE 要保留上一次可信值。
         let mut without_manifest = agent;

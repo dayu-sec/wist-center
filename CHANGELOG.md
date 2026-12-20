@@ -5,6 +5,14 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.51.0-alpha] - 2026-12-20
+
+### 变更
+
+- 数据清单透传/持久化覆盖逐目标采集结果 `collection_targets`（D10），
+  并删除旧 `collection_status` / `collection_detail` 字段。
+- 依赖升级：`wist-control 0.27` / `wist-contracts 0.23`（采集结果对齐多字段模型）。
+
 ## [0.50.0-alpha] - 2026-12-18
 
 ### 新增
