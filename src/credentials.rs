@@ -95,8 +95,19 @@ pub fn build(config: &CenterConfig) -> Result<Option<CredentialService>, String>
     }
     if let Some(path) = &credentials.issuer_public_key_path {
         for key in load_issuer_keys(path, credentials.require_signature)? {
-            peer_config = peer_config.issuer_public_key(key);
+            peer_config = peer_config.issuer_verifier_key(key);
         }
+        let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        // 同目录的 trust bundle / keyset 公钥（由接入脚本或 peer 初始化写入）。
+        for key in load_optional_verifier_keys(&dir.join("trust-bundle-signing.pub"))? {
+            peer_config = peer_config.trust_bundle_verifier_key(key);
+        }
+        for key in load_optional_verifier_keys(&dir.join("issuer-root.pub"))? {
+            peer_config = peer_config.issuer_root_key(key);
+        }
+        // 开启 trust-bundle / keyset 接收路由；bundle 落凭据状态表同目录。
+        peer_config = peer_config
+            .trust_bundle_store(credentials.store_path.with_file_name("trust-bundle.json"));
     }
     let peer = Peer::open(peer_config).map_err(|err| err.to_string())?;
     if peer.rejected_on_load() > 0 {
@@ -122,9 +133,13 @@ fn require_path(
 }
 
 /// 读签发方公钥：**一行一把**（轮换期可同时信任新旧两把）。
+/// 支持旧裸 64-hex（Ed25519）与 `ecdsa-p384-sha384:<194-hex>` 双格式行。
 ///
 /// `required = false`（灰度窗口，验签关着）时文件缺失不致命：现场可能还没重新接入。
-fn load_issuer_keys(path: &std::path::Path, required: bool) -> Result<Vec<Vec<u8>>, String> {
+fn load_issuer_keys(
+    path: &std::path::Path,
+    required: bool,
+) -> Result<Vec<wist_auth::signing::VerifierKey>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if !required => {
@@ -137,15 +152,8 @@ fn load_issuer_keys(path: &std::path::Path, required: bool) -> Result<Vec<Vec<u8
         }
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
-    let keys = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            wist_auth::signing::parse_public_key_hex(line)
-                .map_err(|err| format!("{}: {err}", path.display()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let keys = wist_auth::signing::parse_verifier_keys(&text)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     if keys.is_empty() {
         if required {
             return Err(format!("{} contains no public key", path.display()));
@@ -157,6 +165,17 @@ fn load_issuer_keys(path: &std::path::Path, required: bool) -> Result<Vec<Vec<u8
         );
     }
     Ok(keys)
+}
+
+fn load_optional_verifier_keys(
+    path: &std::path::Path,
+) -> Result<Vec<wist_auth::signing::VerifierKey>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => wist_auth::signing::parse_verifier_keys(&text)
+            .map_err(|err| format!("{}: {err}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("read {}: {err}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -189,8 +208,8 @@ mod tests {
         );
         let keys = load_issuer_keys(&path, true).expect("load");
         assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0], vec![0xaa; 32]);
-        assert_eq!(keys[1], vec![0xbb; 32]);
+        assert_eq!(keys[0].public_key_hex(), "aa".repeat(32));
+        assert_eq!(keys[1].public_key_hex(), "bb".repeat(32));
     }
 
     #[test]

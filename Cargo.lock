@@ -1662,6 +1662,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.6",
  "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2741,6 +2742,44 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "reqwest"
+version = "0.12.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "http 1.5.0",
+ "http-body 1.1.0",
+ "http-body-util",
+ "hyper 1.12.0",
+ "hyper-rustls 0.27.10",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "quinn",
+ "rustls 0.23.46",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "webpki-roots",
+]
 
 [[package]]
 name = "reqwest"
@@ -4037,6 +4076,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "whoami"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4207,26 +4255,27 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea05a606b916e6b042975c8e4e4ad910ddbf0a05fe4c49afb50c5ce2b342f18b"
 dependencies = [
- "reqwest",
+ "reqwest 0.13.5",
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "wist-auth"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69420ddd0ef2d69c7f96b9fb469fbc9bcca0176c02e102dd87d391a139f3406f"
 dependencies = [
+ "chrono",
  "http 1.5.0",
+ "pem",
  "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "x509-parser",
 ]
 
 [[package]]
 name = "wist-center"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -4243,7 +4292,7 @@ dependencies = [
  "orion-sec",
  "orion-variate",
  "rcgen",
- "reqwest",
+ "reqwest 0.13.5",
  "ring",
  "rustls 0.23.46",
  "rustls-pki-types",
@@ -4319,14 +4368,16 @@ dependencies = [
 
 [[package]]
 name = "wist-cred-peer"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6828e916c249702c9c1729b96c81cb62e41e941c8aac5ec1675764a8b7cfd01"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
  "hyper 1.12.0",
  "hyper-util",
+ "log",
+ "rcgen",
+ "reqwest 0.12.28",
+ "ring",
  "rustls 0.23.46",
  "serde",
  "serde_json",
@@ -4335,6 +4386,7 @@ dependencies = [
  "tower",
  "wist-auth",
  "wist-pki",
+ "x509-parser",
 ]
 
 [[package]]

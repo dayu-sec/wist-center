@@ -595,6 +595,7 @@ mod tests {
             expires_at: now + 3600,
             revision: 1,
             revoked_at: None,
+            signature_algorithm: None,
             signature: None,
         };
         let mut request = Request::builder()

@@ -175,7 +175,8 @@ impl GatewayCa {
             .distinguished_name
             .push(DnType::CommonName, common_name.to_string());
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        let key = KeyPair::generate().map_err(|err| format!("failed to generate CA key: {err}"))?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+            .map_err(|err| format!("failed to generate CA key: {err}"))?;
         let certificate = params
             .self_signed(&key)
             .map_err(|err| format!("failed to self-sign gateway CA: {err}"))?;

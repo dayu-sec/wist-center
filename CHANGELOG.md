@@ -5,6 +5,20 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.52.0-alpha] - 2026-12-20
+
+### 新增
+
+- 接入 wist-cred 信任锚包（trust bundle）与 issuer keyset：
+  - 签发公钥支持 Ed25519 与 ECDSA P-384（`ecdsa-p384-sha384:<hex>`）双格式，轮换期可同时信任多把；
+  - 可选加载凭据目录下的 `trust-bundle-signing.pub` / `issuer-root.pub`，开启 trust-bundle / keyset 接收路由，
+    bundle 落到凭据状态表同目录的 `trust-bundle.json`。
+- 自签网关 CA（CA-G）密钥生成升级为 ECDSA P-384。
+
+### 变更
+
+- 依赖升级：`wist-auth 0.4` / `wist-cred-peer 0.6`（P-384 签发与 trust bundle 接收运行时）。
+
 ## [0.51.0-alpha] - 2026-12-20
 
 ### 变更
