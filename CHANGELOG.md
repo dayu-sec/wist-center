@@ -5,6 +5,15 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.53.0-alpha] - 2026-12-21
+
+### 新增
+
+- 新增 `[[credentials.trust_anchors]]` 配置（`file` / `hosts` / 可选 `id`）：
+  把控制中心 CA 等证书公钥配置给 `wist-cred-peer`，由 cred 主动通过
+  `GET /api/v1/internal/trust-anchors` 拉取（不再依赖人工上传）。
+- 依赖升级：`wist-cred-peer 0.7`（信任证书导出端点与 `TrustAnchorFile`）。
+
 ## [0.52.0-alpha] - 2026-12-20
 
 ### 新增

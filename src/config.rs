@@ -234,6 +234,17 @@ impl std::fmt::Debug for EvidenceConfig {
     }
 }
 
+/// `[credentials.trust_anchors]`：本服务向 cred 暴露的证书公钥文件（cred 主动拉取）。
+///
+/// `file` 是容器内可读路径（例如 `/wist-center/ca/control-center.pem`）；
+/// `hosts` 是该锚适用的主机名；`id` 可选（不写时由 cred 按 `peer-<service>-<sha12>` 生成）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialsTrustAnchor {
+    pub file: PathBuf,
+    pub hosts: Vec<String>,
+    pub id: Option<String>,
+}
+
 /// 程序访问凭据（`[credentials]`）：与 `wist-cred` 的「验证方（X）」契约。
 ///
 /// 本服务只做三件事：
@@ -270,6 +281,8 @@ pub struct CredentialsConfig {
     /// 签发方 Ed25519 公钥（裸 32 字节 hex 文本），由 cred 接入包下发。
     /// `require_signature = true` 时必填。
     pub issuer_public_key_path: Option<PathBuf>,
+    /// 需要向 cred 暴露的证书公钥（cred 通过 `GET /api/v1/internal/trust-anchors` 主动拉取）。
+    pub trust_anchors: Vec<CredentialsTrustAnchor>,
 }
 
 impl Default for CredentialsConfig {
@@ -296,6 +309,7 @@ impl Default for CredentialsConfig {
             client_ca_path: None,
             require_signature: true,
             issuer_public_key_path: None,
+            trust_anchors: Vec::new(),
         }
     }
 }
@@ -635,6 +649,16 @@ struct RawCredentialsConfig {
     /// 接入文件（由 `wist-cred` 接入脚本产出）：身份 + 验证策略从它来。
     /// 相对路径按**该文件所在目录**解；文件里的值覆盖本段里的同名字段。
     file: Option<String>,
+    /// 向 cred 暴露的证书公钥文件。
+    trust_anchors: Option<Vec<RawCredentialsTrustAnchor>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCredentialsTrustAnchor {
+    file: Option<String>,
+    #[serde(default)]
+    hosts: Vec<String>,
+    id: Option<String>,
 }
 
 /// `[evidence]`：证据库读口（只读）。
@@ -1105,6 +1129,19 @@ fn normalize_credentials(
         client_ca_path: path(raw.client_ca_path),
         require_signature: raw.require_signature.unwrap_or(defaults.require_signature),
         issuer_public_key_path: path(raw.issuer_public_key_path),
+        trust_anchors: raw
+            .trust_anchors
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let file = normalize_optional(item.file)?;
+                Some(CredentialsTrustAnchor {
+                    file: absolutize_path(config_dir, Path::new(&file)),
+                    hosts: item.hosts,
+                    id: normalize_optional(item.id),
+                })
+            })
+            .collect(),
     })
 }
 
@@ -3282,6 +3319,44 @@ issuer_public_key_path = "issuer-signing.pub"
             config.credentials.issuer_public_key_path,
             Some(dir.join("issuer-signing.pub"))
         );
+    }
+
+    #[test]
+    fn credentials_trust_anchors_are_normalized_from_config() {
+        let _guard = env_guard();
+        let dir = env::temp_dir().join(format!("wist-center-cred-anchors-{}", unique_suffix()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(CONFIG_FILE);
+        fs::write(
+            &path,
+            r#"
+[server]
+listen_addr = "127.0.0.1:3999"
+public_url = "https://center.example.com"
+admin_token = "tok"
+
+[security]
+hmac_secret = "hmac"
+
+[credentials]
+enabled = false
+
+[[credentials.trust_anchors]]
+file = "ca/control-center.pem"
+hosts = ["center.example.com", "wgc.example.com"]
+id = "control-center-ca"
+
+[[credentials.trust_anchors]]
+hosts = ["missing-file-is-skipped"]
+"#,
+        )
+        .expect("write config");
+        let config = CenterConfig::load_from_path(&path).expect("config loads");
+        assert_eq!(config.credentials.trust_anchors.len(), 1);
+        let anchor = &config.credentials.trust_anchors[0];
+        assert_eq!(anchor.file, dir.join("ca/control-center.pem"));
+        assert_eq!(anchor.hosts, vec!["center.example.com", "wgc.example.com"]);
+        assert_eq!(anchor.id.as_deref(), Some("control-center-ca"));
     }
 
     #[test]

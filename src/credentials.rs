@@ -109,6 +109,15 @@ pub fn build(config: &CenterConfig) -> Result<Option<CredentialService>, String>
         peer_config = peer_config
             .trust_bundle_store(credentials.store_path.with_file_name("trust-bundle.json"));
     }
+    // cred 主动拉取的信任锚：配置里显式列出的文件（如 control-center.pem）。
+    for anchor in &credentials.trust_anchors {
+        let mut file =
+            wist_cred_peer::TrustAnchorFile::new(&anchor.file).hosts(anchor.hosts.iter().cloned());
+        if let Some(id) = &anchor.id {
+            file = file.id(id.clone());
+        }
+        peer_config = peer_config.trust_anchor(file);
+    }
     let peer = Peer::open(peer_config).map_err(|err| err.to_string())?;
     if peer.rejected_on_load() > 0 {
         // 非 0 意味着磁盘上的授权记录被改过（或签名密钥换过）。

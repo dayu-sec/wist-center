@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "wist-center"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -4370,9 +4370,9 @@ dependencies = [
 
 [[package]]
 name = "wist-cred-peer"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "019ad233912d8f737ee7aa623ce1237f29857add52d6d99e2ee79b0186efe0c9"
+checksum = "97cfad17ceb81cdd2343e6ceec2743640159568eecdbba6e16f7ff21f4154ea4"
 dependencies = [
  "anyhow",
  "axum",
