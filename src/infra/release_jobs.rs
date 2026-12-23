@@ -731,9 +731,11 @@ pub(crate) const KNOWLEDGE_COMPONENT: &str = "wist-knowledge";
 /// 多平台组件一次录入的**必需平台集**（一次必须齐备）。`None` = 不受限（单制品组件）。
 pub(crate) fn required_platforms(component: &str) -> Option<&'static [&'static str]> {
     match component {
-        // Agentd / Approve / Gops / Gx / gwlinkd：一次录入必须覆盖三平台
+        // galaxy-ops 已不再发布 macOS 制品：只要求两个 Linux musl 平台。
+        "galaxy-ops" => Some(&["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]),
+        // Agentd / Approve / Gx / gwlinkd：一次录入必须覆盖三平台
         // （macOS-ARM + Linux x86_64 / ARM64 的 musl 静态版）。
-        "wist-agentd" | "wist-approve" | "galaxy-ops" | "galaxy-flow" | "wist-gwlinkd" => Some(&[
+        "wist-agentd" | "wist-approve" | "galaxy-flow" | "wist-gwlinkd" => Some(&[
             "aarch64-apple-darwin",
             "x86_64-unknown-linux-musl",
             "aarch64-unknown-linux-musl",
@@ -816,19 +818,19 @@ mod tests {
             "x86_64-unknown-linux-musl",
             "aarch64-unknown-linux-musl",
         ];
-        for component in [
-            "wist-agentd",
-            "wist-approve",
-            "galaxy-ops",
-            "galaxy-flow",
-            "wist-gwlinkd",
-        ] {
+        for component in ["wist-agentd", "wist-approve", "galaxy-flow", "wist-gwlinkd"] {
             assert_eq!(
                 required_platforms(component),
                 Some(required.as_slice()),
                 "{component} 必须是三平台组件"
             );
         }
+        // galaxy-ops 已不再发布 macOS 制品，只要求两个 Linux musl 平台。
+        assert_eq!(
+            required_platforms("galaxy-ops"),
+            Some(["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"].as_slice()),
+            "galaxy-ops 必须是两平台组件（Linux x86_64 / ARM64）"
+        );
         // 单制品组件不受平台集约束。
         assert_eq!(required_platforms("wist-gateway-stack"), None);
         assert_eq!(required_platforms("wist-knowledge"), None);

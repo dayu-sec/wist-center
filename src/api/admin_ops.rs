@@ -1047,7 +1047,7 @@ pub async fn admin_publish_release(
     enqueue_release_job(&state, job, !prefers_async(&headers)).await
 }
 
-/// 批量录入请求体：多平台组件（galaxy-ops / galaxy-flow）一次覆盖三个平台。
+/// 批量录入请求体：多平台组件（galaxy-ops 两平台，galaxy-flow 等三平台）一次覆盖全部平台。
 /// 平台由包自身解析，不由请求声明。
 #[derive(serde::Deserialize)]
 pub struct BatchPublishReleaseRequest {
@@ -1064,8 +1064,9 @@ pub struct BatchArtifact {
 
 /// 批量录入某组件的多平台制品：POST /api/v1/admin/releases/:component/batch。
 ///
-/// 一次请求覆盖**同一版本**的多个平台（wist-agentd / wist-approve / galaxy-ops / galaxy-flow 必须
-/// macOS-ARM / Linux-ARM / Linux-X86 三平台齐备）。所有制品先**下载 + 校验摘要 + 解析身份**，
+/// 一次请求覆盖**同一版本**的多个平台（galaxy-ops 必须 Linux x86_64 / ARM64 两平台齐备；
+/// wist-agentd / wist-approve / galaxy-flow / wist-gwlinkd 必须 macOS-ARM / Linux-ARM / Linux-X86 三平台齐备）。
+/// 所有制品先**下载 + 校验摘要 + 解析身份**，
 /// 任一不合格即整体拒绝（**不落任何记录**）；全部通过后再逐个镜像落库。
 /// 批量录入某组件的多平台制品：POST /api/v1/admin/releases/:component/batch。
 ///
@@ -6103,10 +6104,10 @@ mod tests {
         );
     }
 
-    /// 多平台批量录入：galaxy-ops / galaxy-flow 必须三平台（macOS-ARM / Linux-ARM / Linux-X86）齐备，
-    /// 缺一即整体拒绝且不落记录；齐备则一次落三条（同版本）。
+    /// 多平台批量录入：galaxy-ops 只要求两个 Linux musl 平台齐备（已不再发布 macOS 制品），
+    /// 缺一即整体拒绝且不落记录；齐备则一次落两条（同版本）。
     #[tokio::test]
-    async fn batch_publish_requires_and_records_all_three_platforms() {
+    async fn batch_publish_requires_and_records_two_linux_platforms_for_galaxy_ops() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
@@ -6125,20 +6126,18 @@ mod tests {
                 crate::infra::sha256_hex_bytes(&bytes),
             )
         };
-        let (macos, macos_sha) = mk("aarch64-apple-darwin", b"mac-bin");
         let (linux_x86, lx_sha) = mk("x86_64-unknown-linux-musl", b"lx-bin");
         let (linux_arm, la_sha) = mk("aarch64-unknown-linux-musl", b"la-bin");
 
         let app = super::super::router_for(test_state());
 
-        // 缺一个平台（只给两个）→ 400，且**不落**记录。
+        // 缺 Linux ARM64（只给 x86_64）→ 400，且**不落**记录。
         let (status, _) = post_json(
             &app,
             "/api/v1/admin/releases/galaxy-ops/batch",
             serde_json::json!({
                 "requested_by": "tester",
                 "artifacts": [
-                    { "artifact_url": macos, "expected_sha256": macos_sha },
                     { "artifact_url": linux_x86, "expected_sha256": lx_sha },
                 ],
             }),
@@ -6148,9 +6147,8 @@ mod tests {
         let (_, none_yet) = get_json(&app, "/api/v1/admin/releases/galaxy-ops").await;
         assert_eq!(none_yet, serde_json::json!([]));
 
-        // 三平台齐备 → 200，回**一个安装包**（同版本、三个平台制品各一）。
+        // 两个 Linux 平台齐备 → 200，回**一个安装包**（同版本、两个平台制品各一）。
         let artifacts = serde_json::json!([
-            { "artifact_url": macos, "expected_sha256": macos_sha },
             { "artifact_url": linux_x86, "expected_sha256": lx_sha },
             { "artifact_url": linux_arm, "expected_sha256": la_sha },
         ]);
@@ -6163,7 +6161,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(package["version"], "v2.2.1-alpha");
         let package_artifacts = package["artifacts"].as_array().expect("artifacts");
-        assert_eq!(package_artifacts.len(), 3);
+        assert_eq!(package_artifacts.len(), 2);
         let mut platforms: Vec<String> = package_artifacts
             .iter()
             .map(|artifact| {
@@ -6176,14 +6174,10 @@ mod tests {
         platforms.sort();
         assert_eq!(
             platforms,
-            vec![
-                "aarch64-apple-darwin",
-                "aarch64-unknown-linux-musl",
-                "x86_64-unknown-linux-musl",
-            ]
+            vec!["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl",]
         );
 
-        // 同一批重复提 → 幂等，仍是一个包（三个平台各一，不重复）。
+        // 同一批重复提 → 幂等，仍是一个包（两个平台各一，不重复）。
         let (status, _) = post_json(
             &app,
             "/api/v1/admin/releases/galaxy-ops/batch",
@@ -6194,12 +6188,12 @@ mod tests {
         let (_, list) = get_json(&app, "/api/v1/admin/releases/galaxy-ops").await;
         let list = list.as_array().expect("list");
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0]["artifacts"].as_array().expect("artifacts").len(), 3);
+        assert_eq!(list[0]["artifacts"].as_array().expect("artifacts").len(), 2);
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// agentd 与 galaxy-ops / galaxy-flow 共用同一份发布矩阵（macOS-ARM + Linux x86_64 / ARM64 的
+    /// agentd 与 galaxy-flow 共用同一份三平台发布矩阵（macOS-ARM + Linux x86_64 / ARM64 的
     /// musl 版）—— 网关按平台分别托管 agent 安装包，少一个平台就有主机装不上。
     /// 批量录入时缺平台即整体拒绝，齐备则一次落三条（同版本）。
     #[tokio::test]
