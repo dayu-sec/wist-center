@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 
 use wist_contracts::agent_channel::{FACT_EXTRACT_SEGMENT, SELF_CHECK_SEGMENT, WATCH_FLOW_SEGMENT};
@@ -33,6 +33,8 @@ pub mod error;
 pub use error::{ApiError, ProtocolError, ProtocolErrorEnvelope, Severity};
 mod extract;
 mod gateway_ops;
+/// 网关控制台代理（经 gwlinkd 出站长轮询隧道）。
+mod gateway_proxy_api;
 mod install;
 mod interface_specs;
 /// 开放面探活 + OpenAPI 文档（管理面「接口可用性」页的数据源）。
@@ -586,6 +588,20 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/commands/{command_id}/result",
             post(report_command_result),
+        )
+        // 网关面：控制台代理（gwlinkd 长轮询 + 结果回填，mTLS）
+        .route(
+            "/api/v1/gateway/proxy-requests",
+            get(gateway_proxy_api::poll_proxy_request),
+        )
+        .route(
+            "/api/v1/gateway/proxy-requests/{request_id}/result",
+            post(gateway_proxy_api::report_proxy_result),
+        )
+        // 管理面：网关控制台代理（center admin + x-wist-gateway-token 维护码）
+        .route(
+            "/api/v1/admin/gateways/{gateway_id}/proxy/{*path}",
+            any(gateway_proxy_api::admin_proxy_gateway),
         )
         // 管理面：规则 / 配置发布入口（wparse-rules / wparse-infra）。
         // 发布复用 wparse-proxy 的命令队列；gwlinkd relay 原样执行。

@@ -4282,6 +4282,7 @@ dependencies = [
  "async-trait",
  "aws-sdk-s3",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "env_logger",
  "flate2",

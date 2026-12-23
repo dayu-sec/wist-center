@@ -9,6 +9,7 @@ use wist_control::types::DateTime;
 use wist_error::{StoreError, StoreReason};
 
 use crate::config::GatewayCredentialSeed;
+use crate::gateway_proxy::{PENDING_TTL_SECONDS, ProxyLimits, ProxyRequest, ProxyResponse};
 
 use super::commands::{CommandRecord, TargetCommandRecord};
 use super::{
@@ -27,6 +28,9 @@ pub struct PgStore {
 /// 绑定事务里用来串行化 `wp_ins_id` 分配的 advisory lock 键（字面量 `WPINSID`）。
 /// 只影响并发 bind（低频管理操作），不影响 30s 一次的状态心跳写入。
 const WP_INS_ID_ADVISORY_LOCK: i64 = 0x0057_5049_4E53_4944;
+/// 代理队列入队事务的 advisory lock 键（字面量 `PRXQUEUE`）：
+/// 让「统计当前待处理条数/字节」与「插入新请求」在多实例间串行，配额才不会被并发突破。
+const PROXY_QUEUE_ADVISORY_LOCK: i64 = 0x5052_5851_5545_5545;
 
 impl PgStore {
     pub async fn connect(database_url: &str) -> Result<Self, StoreError> {
@@ -1980,6 +1984,171 @@ impl Store for PgStore {
             .source_raw_err(StoreReason::Sql, "commit allocate transaction")?;
         Ok(AllocateWpInsIdOutcome::Allocated(binding_from_row(&row)))
     }
+
+    // ── 网关代理队列 ────────────────────────────────────────────────
+
+    async fn enqueue_proxy_request(
+        &self,
+        gateway_id: &str,
+        request: &ProxyRequest,
+        bytes: usize,
+        limits: ProxyLimits,
+    ) -> Result<(), StoreError> {
+        let payload = serde_json::to_value(request)
+            .source_err(StoreReason::Json, "serialize proxy request")?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .source_raw_err(StoreReason::Sql, "begin proxy enqueue")?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(PROXY_QUEUE_ADVISORY_LOCK)
+            .execute(&mut *tx)
+            .await
+            .source_raw_err(StoreReason::Sql, "lock proxy queue")?;
+        sqlx::query(
+            "DELETE FROM gateway_proxy_requests \
+              WHERE created_at < NOW() - ($1::bigint * INTERVAL '1 second')",
+        )
+        .bind(PENDING_TTL_SECONDS)
+        .execute(&mut *tx)
+        .await
+        .source_raw_err(StoreReason::Sql, "prune expired proxy requests")?;
+        let (gateway_count, gateway_bytes, total_bytes): (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                COUNT(*) FILTER (WHERE gateway_id = $1)::bigint, \
+                COALESCE(SUM(bytes) FILTER (WHERE gateway_id = $1), 0)::bigint, \
+                COALESCE(SUM(bytes), 0)::bigint \
+             FROM gateway_proxy_requests WHERE response IS NULL",
+        )
+        .bind(gateway_id)
+        .fetch_one(&mut *tx)
+        .await
+        .source_raw_err(StoreReason::Sql, "sum pending proxy requests")?;
+        let bytes_i64 = bytes as i64;
+        if gateway_count >= limits.max_count_per_gateway as i64 {
+            return Err(StoreReason::Conflict.to_err().with_detail(format!(
+                "proxy queue full for gateway {gateway_id} ({gateway_count} pending)"
+            )));
+        }
+        if gateway_bytes + bytes_i64 > limits.max_bytes_per_gateway as i64 {
+            return Err(StoreReason::Conflict.to_err().with_detail(format!(
+                "proxy queue byte budget exceeded for gateway {gateway_id}"
+            )));
+        }
+        if total_bytes + bytes_i64 > limits.max_bytes_total as i64 {
+            return Err(StoreReason::Conflict
+                .to_err()
+                .with_detail("proxy queue global byte budget exceeded"));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO gateway_proxy_requests \
+                (request_id, gateway_id, payload, bytes, created_at) \
+             VALUES ($1, $2, $3, $4, NOW())",
+        )
+        .bind(&request.id)
+        .bind(gateway_id)
+        .bind(payload)
+        .bind(bytes_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let sqlx::Error::Database(db) = &err
+                && db.code().as_deref() == Some("23505")
+            {
+                return StoreReason::Conflict
+                    .to_err()
+                    .with_detail(request.id.clone());
+            }
+            StoreReason::Sql.to_err().with_detail(err.to_string())
+        })?;
+        let _ = inserted;
+        tx.commit()
+            .await
+            .source_raw_err(StoreReason::Sql, "commit proxy enqueue")?;
+        Ok(())
+    }
+
+    async fn lease_proxy_request(
+        &self,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyRequest>, StoreError> {
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "UPDATE gateway_proxy_requests SET leased_at = NOW() \
+              WHERE request_id = ( \
+                    SELECT request_id FROM gateway_proxy_requests \
+                     WHERE gateway_id = $1 \
+                       AND response IS NULL \
+                       AND leased_at IS NULL \
+                       AND created_at > NOW() - ($2::bigint * INTERVAL '1 second') \
+                     ORDER BY created_at \
+                     FOR UPDATE SKIP LOCKED \
+                     LIMIT 1) \
+             RETURNING payload",
+        )
+        .bind(gateway_id)
+        .bind(PENDING_TTL_SECONDS)
+        .fetch_optional(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "lease proxy request")?;
+        row.map(|(payload,)| {
+            serde_json::from_value(payload)
+                .source_err(StoreReason::Json, "deserialize proxy request")
+        })
+        .transpose()
+    }
+
+    async fn poll_proxy_response(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyResponse>, StoreError> {
+        let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
+            "SELECT response FROM gateway_proxy_requests \
+              WHERE request_id = $1 AND gateway_id = $2",
+        )
+        .bind(request_id)
+        .bind(gateway_id)
+        .fetch_optional(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "poll proxy response")?;
+        let Some((Some(response),)) = row else {
+            return Ok(None);
+        };
+        serde_json::from_value(response)
+            .map(Some)
+            .source_err(StoreReason::Json, "deserialize proxy response")
+    }
+
+    async fn complete_proxy_request(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+        response: &ProxyResponse,
+    ) -> Result<bool, StoreError> {
+        let payload = serde_json::to_value(response)
+            .source_err(StoreReason::Json, "serialize proxy response")?;
+        let affected = sqlx::query(
+            "UPDATE gateway_proxy_requests SET response = $3 \
+              WHERE request_id = $1 AND gateway_id = $2 AND response IS NULL",
+        )
+        .bind(request_id)
+        .bind(gateway_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "complete proxy request")?;
+        Ok(affected.rows_affected() > 0)
+    }
+
+    async fn cancel_proxy_request(&self, request_id: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM gateway_proxy_requests WHERE request_id = $1")
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .source_raw_err(StoreReason::Sql, "cancel proxy request")?;
+        Ok(())
+    }
 }
 
 /// `gateway_customer_bindings` 行 → 记录（时间列直接读 chrono）。
@@ -2036,6 +2205,34 @@ impl ReleaseRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 代理队列的表与索引必须随二进制编译进 schema（启动时由 `apply_schema` 幂等建表）。
+    #[test]
+    fn schema_carries_gateway_proxy_requests_table() {
+        let schema = include_str!("../../docker/initdb/01_schema.sql");
+        assert!(
+            schema.contains("CREATE TABLE IF NOT EXISTS gateway_proxy_requests"),
+            "schema 缺 gateway_proxy_requests 表"
+        );
+        assert!(
+            schema.contains("idx_gateway_proxy_requests_pending"),
+            "schema 缺 pending 部分索引（长轮询租出会退化成全表扫）"
+        );
+        for column in [
+            "request_id",
+            "gateway_id",
+            "payload",
+            "bytes",
+            "leased_at",
+            "response",
+            "created_at",
+        ] {
+            assert!(
+                schema.contains(column),
+                "gateway_proxy_requests 缺列 {column}"
+            );
+        }
+    }
 
     /// 回归：0.34.0 的 upsert SQL 被一行 `--` 注释吞掉尾部，导致整句 `syntax error at
     /// end of input`。这里钉住 SQL 的**静态形状**（便宜、CI 里默认跑）。

@@ -5,6 +5,35 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [Unreleased]
+
+**网关控制台代理（经 gwlinkd 出站长轮询）与共享代理队列。**
+
+### 新增
+
+- 管理面代理 `ANY /api/v1/admin/gateways/{gateway_id}/proxy/{*path}`：要求中心 admin 凭据 +
+  `x-wist-gateway-token` 维护授权码（原样作为网关 Bearer）；路径/方法白名单只开放
+  `/api/v1/admin/**` 与安装码 / 版本精确路径，拒绝 `..`、`%2F`、控制字符、`CONNECT`/`TRACE`
+  及 `/api/v1/admin/maintenance-grants*`；归档网关返回 `409 gateway_archived`。
+- 网关面（mTLS）：`GET /api/v1/gateway/proxy-requests`（长轮询租出）与
+  `POST /api/v1/gateway/proxy-requests/{request_id}/result`（回填结果）；网关侧接口文档同步补充。
+- 代理队列落共享 Store（`PgStore` 表 `gateway_proxy_requests` / `FileStore` 快照 `proxy_requests`），
+  支持多实例与滚动发布；单网关上限 64 条 / 64MiB、全局 256MiB、60s TTL 清理。
+- 新增错误码 `gateway_proxy_*`（路径/方法拒绝、缺维护码、请求不存在、超时、上游错误等）。
+
+### 变更
+
+- 代理响应统一 `Cache-Control: no-store`（含 4xx/5xx）并带 `x-wist-proxy-upstream: gateway`，
+  便于前端区分中心会话失效与网关维护码失效；代理写入可信客户端指纹 `x-wist-proxy-client` 供网关分桶限流。
+- 代理入队/租出/回填均在共享存储中校验网关归属（错网关回填返回 404），断连/超时由 guard 清理排队项；
+  依赖新增 `base64`。
+
+### 测试
+
+- 代理队列：roundtrip、配额限制、TTL 过期清理、网关隔离与配额释放、全局字节预算、重复 id 冲突；
+- handler 级：共享 Store 成功往返与 guard 清理、`no-store` / 归档 409 / 路径拒绝、
+  gwlinkd 轮询与结果回填、重复回填 404；路径 / 方法白名单（含 `%2F`、`%2e%2e`、编码路径）与 schema 静态守卫。
+
 ## [0.53.0-alpha] - 2026-12-21
 
 ### 新增

@@ -11,6 +11,7 @@ pub mod api;
 pub mod config;
 /// 程序访问凭据（`wist-cred` 验证方）：接收摘要 + 管理面 token 校验。
 pub mod credentials;
+pub mod gateway_proxy;
 pub mod infra;
 pub mod wparse_proxy;
 // NOTE(hand-added): 本进程运行日志（`[log]` 段）已抽到共享 crate `wist-log`（见 config 里的 `wist_log::LogSection`）。

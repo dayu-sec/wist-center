@@ -23,6 +23,7 @@ use super::commands::{CommandRecord, TargetCommandRecord};
 use super::jobs::{CancelOutcome, JobProgress, JobRecord};
 use super::{ReleaseArtifact, ReleasePackage, sha256_hex};
 use crate::config::GatewayCredentialSeed;
+use crate::gateway_proxy::{PENDING_TTL_SECONDS, ProxyLimits, ProxyRequest, ProxyResponse};
 
 pub use wist_error::{StoreError, StoreReason};
 
@@ -62,6 +63,27 @@ pub struct CenterStoreSnapshot {
     /// 逐目标投递记录（与 `commands` 一起写，单独存便于按 id 查）。
     #[serde(default)]
     pub target_commands: Vec<TargetCommandRecord>,
+    /// 网关代理队列（管理面 → gwlinkd 长轮询；跨实例共享）。
+    #[serde(default)]
+    pub proxy_requests: Vec<StoredProxyRequest>,
+}
+
+/// 一条排队中的网关代理请求（映射模型无对应物：纯传输态，TTL 后清理）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProxyRequest {
+    pub gateway_id: String,
+    pub request: ProxyRequest,
+    /// 入队时估算的占用字节数（供队列配额统计）。
+    #[serde(default)]
+    pub bytes: usize,
+    /// 入队时刻（unix 秒）；超过 `PENDING_TTL_SECONDS` 清理。
+    pub created_at: i64,
+    /// 被 gwlinkd 取走的时刻；`Some` 后不再重复租出。
+    #[serde(default)]
+    pub leased_at: Option<i64>,
+    /// gwlinkd 回填的响应；`Some` 后不再计入待处理配额。
+    #[serde(default)]
+    pub response: Option<ProxyResponse>,
 }
 
 /// 签发注册 Token 的入参（映射模型 GatewayEnrollmentToken 的签发侧可变字段）。
@@ -212,6 +234,13 @@ pub struct GatewayBindingAuditEvent {
 /// 字符串截断（审计 / `last_error` 不该被超长输入撑大）。
 fn bounded(value: &str, max_chars: usize) -> String {
     value.trim().chars().take(max_chars).collect()
+}
+
+/// 清理超过 TTL 的代理请求（调用方早已超时，留着只会占配额）。
+fn prune_expired_proxy_requests(snapshot: &mut CenterStoreSnapshot, now: i64) {
+    snapshot
+        .proxy_requests
+        .retain(|entry| entry.created_at > now - PENDING_TTL_SECONDS);
 }
 
 /// 追加一条换绑审计（每网关有界保留最近 100 条）。
@@ -1070,6 +1099,37 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         &self,
         targets: &[TargetCommandRecord],
     ) -> Result<(), StoreError>;
+
+    // ── 网关代理队列（管理面 → gwlinkd 长轮询）──────────────────────────
+
+    /// 入队一条代理请求；超过网关级 / 全中心配额 → `Conflict`。
+    async fn enqueue_proxy_request(
+        &self,
+        gateway_id: &str,
+        request: &ProxyRequest,
+        bytes: usize,
+        limits: ProxyLimits,
+    ) -> Result<(), StoreError>;
+    /// 租出一条待发的代理请求（租出后不再重复租出；TTL 过期的不租）。
+    async fn lease_proxy_request(
+        &self,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyRequest>, StoreError>;
+    /// 查询某请求的响应（尚未回填 / 不属于该网关 → `None`）。
+    async fn poll_proxy_response(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyResponse>, StoreError>;
+    /// 回填 gwlinkd 的响应；请求不存在 / 网关不符 / 已回填 → `false`。
+    async fn complete_proxy_request(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+        response: &ProxyResponse,
+    ) -> Result<bool, StoreError>;
+    /// 删除一条请求（调用方超时 / 断连时清理）。
+    async fn cancel_proxy_request(&self, request_id: &str) -> Result<(), StoreError>;
 }
 
 impl FileStore {
@@ -2344,6 +2404,134 @@ impl FileStore {
         Ok(agents)
     }
 
+    // ── 网关代理队列 ──────────────────────────────────────────────
+
+    pub fn enqueue_proxy_request(
+        &self,
+        gateway_id: &str,
+        request: &ProxyRequest,
+        bytes: usize,
+        limits: ProxyLimits,
+    ) -> Result<(), StoreError> {
+        let now = chrono::Utc::now().timestamp();
+        self.update(|snapshot| {
+            prune_expired_proxy_requests(snapshot, now);
+            if snapshot
+                .proxy_requests
+                .iter()
+                .any(|entry| entry.request.id == request.id)
+            {
+                return Err(StoreReason::Conflict
+                    .to_err()
+                    .with_detail(request.id.clone()));
+            }
+            let pending = snapshot
+                .proxy_requests
+                .iter()
+                .filter(|entry| entry.response.is_none());
+            let mut gateway_count = 0_usize;
+            let mut gateway_bytes = 0_usize;
+            let mut total_bytes = 0_usize;
+            for entry in pending {
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                if entry.gateway_id == gateway_id {
+                    gateway_count += 1;
+                    gateway_bytes = gateway_bytes.saturating_add(entry.bytes);
+                }
+            }
+            if gateway_count >= limits.max_count_per_gateway {
+                return Err(StoreReason::Conflict.to_err().with_detail(format!(
+                    "proxy queue full for gateway {gateway_id} ({gateway_count} pending)"
+                )));
+            }
+            if gateway_bytes.saturating_add(bytes) > limits.max_bytes_per_gateway {
+                return Err(StoreReason::Conflict.to_err().with_detail(format!(
+                    "proxy queue byte budget exceeded for gateway {gateway_id}"
+                )));
+            }
+            if total_bytes.saturating_add(bytes) > limits.max_bytes_total {
+                return Err(StoreReason::Conflict
+                    .to_err()
+                    .with_detail("proxy queue global byte budget exceeded"));
+            }
+            snapshot.proxy_requests.push(StoredProxyRequest {
+                gateway_id: gateway_id.to_string(),
+                request: request.clone(),
+                bytes,
+                created_at: now,
+                leased_at: None,
+                response: None,
+            });
+            Ok(())
+        })??;
+        Ok(())
+    }
+
+    pub fn lease_proxy_request(
+        &self,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyRequest>, StoreError> {
+        let now = chrono::Utc::now().timestamp();
+        self.update(|snapshot| {
+            prune_expired_proxy_requests(snapshot, now);
+            let Some(entry) = snapshot.proxy_requests.iter_mut().find(|entry| {
+                entry.gateway_id == gateway_id
+                    && entry.response.is_none()
+                    && entry.leased_at.is_none()
+            }) else {
+                return Ok(None);
+            };
+            entry.leased_at = Some(now);
+            Ok(Some(entry.request.clone()))
+        })?
+    }
+
+    pub fn poll_proxy_response(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyResponse>, StoreError> {
+        let snapshot = self.load()?;
+        Ok(snapshot
+            .proxy_requests
+            .into_iter()
+            .find(|entry| entry.request.id == request_id && entry.gateway_id == gateway_id)
+            .and_then(|entry| entry.response))
+    }
+
+    pub fn complete_proxy_request(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+        response: &ProxyResponse,
+    ) -> Result<bool, StoreError> {
+        let now = chrono::Utc::now().timestamp();
+        self.update(|snapshot| {
+            prune_expired_proxy_requests(snapshot, now);
+            let Some(entry) = snapshot
+                .proxy_requests
+                .iter_mut()
+                .find(|entry| entry.request.id == request_id && entry.gateway_id == gateway_id)
+            else {
+                return Ok(false);
+            };
+            if entry.response.is_some() {
+                return Ok(false);
+            }
+            entry.response = Some(response.clone());
+            Ok(true)
+        })?
+    }
+
+    pub fn cancel_proxy_request(&self, request_id: &str) -> Result<(), StoreError> {
+        self.update(|snapshot| {
+            snapshot
+                .proxy_requests
+                .retain(|entry| entry.request.id != request_id);
+        })?;
+        Ok(())
+    }
+
     fn lock(&self) -> Result<StoreLockGuard<'_>, StoreError> {
         let process_guard = self.lock.lock().map_err(|_| {
             StoreReason::Io
@@ -2888,6 +3076,44 @@ impl Store for FileStore {
         gateway_id: &str,
     ) -> Result<AllocateWpInsIdOutcome, StoreError> {
         FileStore::allocate_wp_ins_id_if_released(self, gateway_id)
+    }
+
+    async fn enqueue_proxy_request(
+        &self,
+        gateway_id: &str,
+        request: &ProxyRequest,
+        bytes: usize,
+        limits: ProxyLimits,
+    ) -> Result<(), StoreError> {
+        FileStore::enqueue_proxy_request(self, gateway_id, request, bytes, limits)
+    }
+
+    async fn lease_proxy_request(
+        &self,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyRequest>, StoreError> {
+        FileStore::lease_proxy_request(self, gateway_id)
+    }
+
+    async fn poll_proxy_response(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+    ) -> Result<Option<ProxyResponse>, StoreError> {
+        FileStore::poll_proxy_response(self, request_id, gateway_id)
+    }
+
+    async fn complete_proxy_request(
+        &self,
+        request_id: &str,
+        gateway_id: &str,
+        response: &ProxyResponse,
+    ) -> Result<bool, StoreError> {
+        FileStore::complete_proxy_request(self, request_id, gateway_id, response)
+    }
+
+    async fn cancel_proxy_request(&self, request_id: &str) -> Result<(), StoreError> {
+        FileStore::cancel_proxy_request(self, request_id)
     }
 }
 

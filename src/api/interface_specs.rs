@@ -275,6 +275,38 @@ pub(super) fn gateway_openapi_document(base_url: &str) -> Value {
                     }
                 }
             },
+            "/api/v1/gateway/proxy-requests": {
+                "get": {
+                    "summary": "长轮询网关控制台代理请求",
+                    "description": "gwlinkd 长轮询取一条管理面下发的 gateway-api 代理请求；无请求时挂起约 25s 后返回 204。",
+                    "tags": ["gateway"],
+                    "parameters": [
+                        query_param("gateway_id", true, "网关 id（必须与客户端证书身份一致）")
+                    ],
+                    "responses": {
+                        "200": object_response("一条代理请求"),
+                        "204": { "description": "窗口内暂无代理请求" },
+                        "401": error_response("缺少或无效的网关客户端证书")
+                    }
+                }
+            },
+            "/api/v1/gateway/proxy-requests/{request_id}/result": {
+                "post": {
+                    "summary": "回填网关控制台代理结果",
+                    "description": "gwlinkd 回传 gateway-api 的响应（状态码、响应头与 base64 body）。",
+                    "tags": ["gateway"],
+                    "parameters": [path_param("request_id", "代理请求 id")],
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "type": "object" } } }
+                    },
+                    "responses": {
+                        "204": { "description": "已回填" },
+                        "401": error_response("缺少或无效的网关客户端证书"),
+                        "404": error_response("请求不存在或已过期")
+                    }
+                }
+            },
             "/api/v1/gateway/link-upstream": {
                 "get": {
                     "summary": "链接上级 / 拉取网关初始配置",

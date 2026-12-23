@@ -310,3 +310,21 @@ CREATE INDEX IF NOT EXISTS idx_target_commands_command
   ON target_commands (command_id, target_id);
 CREATE INDEX IF NOT EXISTS idx_target_commands_target
   ON target_commands (target_id);
+
+-- 网关代理队列：管理面入队 → gwlinkd 长轮询租出 → 回填结果。
+-- 放库里而不是进程内存，center 多实例 / 滚动发布时也能共享同一条请求；
+-- 过期行由入队事务按 created_at 清理（TTL 60s > 管理面等待 30s）。
+CREATE TABLE IF NOT EXISTS gateway_proxy_requests (
+  request_id TEXT PRIMARY KEY,
+  gateway_id TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  bytes BIGINT NOT NULL DEFAULT 0,
+  leased_at TIMESTAMPTZ,
+  response JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_gateway_proxy_requests_pending
+  ON gateway_proxy_requests (gateway_id, created_at)
+  WHERE leased_at IS NULL AND response IS NULL;
+CREATE INDEX IF NOT EXISTS idx_gateway_proxy_requests_created
+  ON gateway_proxy_requests (created_at);
