@@ -5,6 +5,14 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.54.1-alpha] - 2026-12-23
+
+### 修复
+
+- **`galaxy-ops` 批量发布只要求两个 Linux musl 平台**：`x86_64-unknown-linux-musl` /
+  `aarch64-unknown-linux-musl`；`galaxy-ops` 已不再发布 macOS 制品，中心不再因缺少
+  `aarch64-apple-darwin` 拒绝整批录入。其他多平台组件仍保持三平台要求。
+
 ## [0.54.0-alpha] - 2026-12-23
 
 **网关控制台代理（经 gwlinkd 出站长轮询）与共享代理队列。**

@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "wist-center"
-version = "0.54.0"
+version = "0.54.1"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
