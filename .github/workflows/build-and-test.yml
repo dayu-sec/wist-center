@@ -16,6 +16,8 @@ permissions:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    # macOS 测试为可选（runner 容量受限时不阻断 Linux 门禁）。
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:

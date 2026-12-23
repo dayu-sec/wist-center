@@ -83,11 +83,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # 1b. macOS 二进制：只 gate GitHub Release，不阻塞镜像构建。
+  # 1b. macOS 二进制：**可选**（托管 macos runner 可能排队失败），失败不阻断 Linux 制品、镜像与 Release。
   build-macos:
     name: Build aarch64-apple-darwin
     needs: [test]
     runs-on: macos-15
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -310,6 +311,8 @@ jobs:
   # 3. 发布 tarball 到 GitHub Release
   release:
     needs: [build-linux, build-macos]
+    # macOS 是可选产物：它在时一并挂 Release，失败/缺失时仍发布 Linux 两个平台。
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -331,7 +334,7 @@ jobs:
           files: artifacts/*.tar.gz
 
 # 注：本工作流产出二进制 tarball + 多架构容器镜像。
-#   - tarball：三个平台的原生产物，挂到 GitHub Release（release job）。
+#   - tarball：Linux 两个平台必选 + macOS 可选，挂到 GitHub Release（release job）。
 #   - 镜像：**原生分架构**构建（amd64 在 ubuntu-24.04、arm64 在 ubuntu-24.04-arm），
 #     各自按 digest 推到 ghcr.io，docker-manifest 在 ghcr 内建多架构 index。
 #     **不使用 QEMU**：arm64 原生跑 Dockerfile，避免 apt 在模拟器里耗时 10 分钟以上。
