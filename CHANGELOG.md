@@ -5,6 +5,16 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.56.0-alpha] - 2026-12-24
+
+### 新增
+
+- 内嵌 `wist-cred-peer 0.8` 的安全资源存储：接收 cred 推送的密文信封，内存解密、密文落盘，
+  重启重新解密；默认路径在 `credentials.json` 同目录（`state/secrets.json` / `state/secret.key`）；
+- 网关代理维护码支持平台托管：请求未带 `x-wist-gateway-token` 时，按 `maintenance_secret_collection`
+  （默认 `gateway-maintenance`）与 key=`gateway_id` 从内嵌 peer 的内存明文读取；请求头仍然优先；
+- `[credentials]` 新增 `secrets_store_path` / `secrets_key_path` / `maintenance_secret_collection` 可选项。
+
 ## [0.55.0-alpha] - 2026-12-24
 
 ### 新增

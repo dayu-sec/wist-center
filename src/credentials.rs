@@ -89,7 +89,11 @@ pub fn build(config: &CenterConfig) -> Result<Option<CredentialService>, String>
     let mut peer_config =
         PeerConfig::new(credentials.audience.clone(), credentials.store_path.clone())
             .known_roles(credentials.known_roles.clone())
-            .require_signature(credentials.require_signature);
+            .require_signature(credentials.require_signature)
+            .secret_store(
+                credentials.secrets_store_path.clone(),
+                credentials.secrets_key_path.clone(),
+            );
     for issuer in &credentials.allowed_issuers {
         peer_config = peer_config.allow_issuer(issuer.clone());
     }

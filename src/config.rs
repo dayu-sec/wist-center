@@ -105,6 +105,11 @@ const DEFAULT_CREDENTIALS_ISSUERS: &[&str] = &["wist-cred"];
 const DEFAULT_CREDENTIALS_KNOWN_ROLES: &[&str] = &["admin", "api"];
 /// 进管理面所需角色（空 = 不按角色卡）。
 const DEFAULT_CREDENTIALS_ADMIN_ROLES: &[&str] = &["admin"];
+/// 安全资源密文缓存与订阅者私钥（缺省与 `credentials.json` 同目录）。
+const DEFAULT_CREDENTIALS_SECRETS_STORE_PATH: &str = "state/secrets.json";
+const DEFAULT_CREDENTIALS_SECRETS_KEY_PATH: &str = "state/secret.key";
+/// 网关维护码所在的安全资源集合名（条目 key = gateway_id）。
+const DEFAULT_MAINTENANCE_SECRET_COLLECTION: &str = "gateway-maintenance";
 /// 开放面接受的角色（与 `api::open_auth` 同口径）：`api` 是主名，
 /// `investigation:run` 是**旧名** —— 只为一版兼容期留着（已接入现场的 `cred.toml`
 /// 里 `roles` 写的是它，改名的现场还在陆续重接）。
@@ -283,6 +288,14 @@ pub struct CredentialsConfig {
     pub issuer_public_key_path: Option<PathBuf>,
     /// 需要向 cred 暴露的证书公钥（cred 通过 `GET /api/v1/internal/trust-anchors` 主动拉取）。
     pub trust_anchors: Vec<CredentialsTrustAnchor>,
+    /// 安全资源（订阅者秘密）的密文缓存与订阅者私钥落点。
+    ///
+    /// 默认取 `store_path` 同目录的 `secrets.json` / `secret.key`（私钥文件不存在时自动生成，0600）。
+    /// 启用 `[credentials]` 后宿主即可通过内嵌的 `Peer` 读取内存中的解密结果。
+    pub secrets_store_path: PathBuf,
+    pub secrets_key_path: PathBuf,
+    /// 网关维护码所在的安全资源集合名（条目 key = gateway_id）。
+    pub maintenance_secret_collection: String,
 }
 
 impl Default for CredentialsConfig {
@@ -310,6 +323,9 @@ impl Default for CredentialsConfig {
             require_signature: true,
             issuer_public_key_path: None,
             trust_anchors: Vec::new(),
+            secrets_store_path: PathBuf::from(DEFAULT_CREDENTIALS_SECRETS_STORE_PATH),
+            secrets_key_path: PathBuf::from(DEFAULT_CREDENTIALS_SECRETS_KEY_PATH),
+            maintenance_secret_collection: DEFAULT_MAINTENANCE_SECRET_COLLECTION.to_string(),
         }
     }
 }
@@ -651,6 +667,11 @@ struct RawCredentialsConfig {
     file: Option<String>,
     /// 向 cred 暴露的证书公钥文件。
     trust_anchors: Option<Vec<RawCredentialsTrustAnchor>>,
+    /// 安全资源密文缓存 / 私钥路径（缺省 = `store_path` 同目录）。
+    secrets_store_path: Option<String>,
+    secrets_key_path: Option<String>,
+    /// 网关维护码所在集合名（缺省 `gateway-maintenance`）。
+    maintenance_secret_collection: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1109,14 +1130,20 @@ fn normalize_credentials(
     let path = |value: Option<String>| {
         normalize_optional(value).map(|value| absolutize_path(config_dir, Path::new(&value)))
     };
+    let store_path = raw
+        .store_path
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| absolutize_path(config_dir, Path::new(&value)))
+        .unwrap_or_else(|| absolutize_path(config_dir, &defaults.store_path));
+    let secrets_store_path =
+        path(raw.secrets_store_path).unwrap_or_else(|| store_path.with_file_name("secrets.json"));
+    let secrets_key_path =
+        path(raw.secrets_key_path).unwrap_or_else(|| store_path.with_file_name("secret.key"));
     Ok(CredentialsConfig {
         enabled: raw.enabled.unwrap_or(defaults.enabled),
         listen_addr: normalize_optional(raw.listen_addr),
-        store_path: raw
-            .store_path
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| absolutize_path(config_dir, Path::new(&value)))
-            .unwrap_or_else(|| absolutize_path(config_dir, &defaults.store_path)),
+        store_path,
         audience: raw
             .audience
             .filter(|value| !value.trim().is_empty())
@@ -1138,10 +1165,16 @@ fn normalize_credentials(
                 Some(CredentialsTrustAnchor {
                     file: absolutize_path(config_dir, Path::new(&file)),
                     hosts: item.hosts,
-                    id: normalize_optional(item.id),
+                    id: item.id,
                 })
             })
             .collect(),
+        secrets_store_path,
+        secrets_key_path,
+        maintenance_secret_collection: raw
+            .maintenance_secret_collection
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(defaults.maintenance_secret_collection),
     })
 }
 

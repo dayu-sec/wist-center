@@ -184,6 +184,24 @@ fn bearer_maintenance_code(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+/// 解析本次维护码：**优先请求头**；请求头缺省时，从宿主内嵌 peer 的内存安全资源里取。
+///
+/// 资源集合名来自 `[credentials].maintenance_secret_collection`，条目 key 是 `gateway_id`。
+/// 没有配置 `[credentials]` / 订阅里没这个网关 / 值为空 → 返回 `None`（调用方回原来的缺头错误）。
+fn maintenance_code_for(state: &ApiState, headers: &HeaderMap, gateway_id: &str) -> Option<String> {
+    if let Some(code) = bearer_maintenance_code(headers) {
+        return Some(code);
+    }
+    let verifier = state.credentials.as_ref()?;
+    let value = verifier.peer().secret_value(
+        &state.config.credentials.maintenance_secret_collection,
+        gateway_id,
+    )?;
+    let code = String::from_utf8(value.value.to_vec()).ok()?;
+    let code = code.trim().to_string();
+    if code.is_empty() { None } else { Some(code) }
+}
+
 async fn ensure_gateway_not_archived(state: &ApiState, gateway_id: &str) -> Option<Response> {
     match state.store.get_gateway(gateway_id).await {
         Ok(Some(stored)) if stored.archived_at.is_some() => Some(
@@ -230,10 +248,12 @@ async fn admin_proxy_gateway_inner(
     if let Err(response) = super::admin_auth::require_admin_bearer(&state, headers, &client_key) {
         return response;
     }
-    let Some(code) = bearer_maintenance_code(headers) else {
+    let Some(code) = maintenance_code_for(&state, headers, &gateway_id) else {
         return ApiError::bad_request(
             codes::GATEWAY_PROXY_MAINTENANCE_CODE_REQUIRED,
-            format!("missing {MAINTENANCE_HEADER} header (gateway maintenance authorization code)"),
+            format!(
+                "missing {MAINTENANCE_HEADER} header and no shipped maintenance code for gateway {gateway_id}"
+            ),
         )
         .into_response();
     };
@@ -926,5 +946,59 @@ mod tests {
             .await
             .expect("duplicate report response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn maintenance_code_falls_back_to_shipped_secret_and_header_wins() {
+        use crate::credentials::CredentialVerifier;
+        use wist_cred_peer::{Config as PeerConfig, Peer};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wic-maintenance-secret-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let peer = Peer::open(
+            PeerConfig::new("wist-center", dir.join("credentials.json"))
+                .secret_store(dir.join("secrets.json"), dir.join("secret.key")),
+        )
+        .expect("open peer");
+        let public_hex = peer.secret_public_key_hex().expect("public key");
+        let kid = peer.secret_kid().expect("kid").to_string();
+        let mut public = [0u8; 32];
+        for (index, chunk) in public_hex.as_bytes().chunks(2).enumerate() {
+            public[index] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+        }
+        let aad = wist_auth::envelope::secret_aad("gateway-maintenance", "gw-001", "cek-1");
+        let envelope = wist_auth::envelope::encrypt(
+            b"wmg_shipped",
+            &aad,
+            &[wist_auth::envelope::RecipientKey::new(kid, public)],
+        )
+        .expect("encrypt");
+        peer.secret_store()
+            .expect("secret store")
+            .apply("gateway-maintenance", "gw-001", 1, "cek-1", &envelope)
+            .expect("apply");
+
+        let mut state = test_state();
+        state.credentials = Some(CredentialVerifier::new(peer));
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            maintenance_code_for(&state, &empty, "gw-001").as_deref(),
+            Some("wmg_shipped")
+        );
+        assert_eq!(maintenance_code_for(&state, &empty, "gw-unknown"), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(MAINTENANCE_HEADER, "wmg_header".parse().unwrap());
+        assert_eq!(
+            maintenance_code_for(&state, &headers, "gw-001").as_deref(),
+            Some("wmg_header")
+        );
     }
 }
