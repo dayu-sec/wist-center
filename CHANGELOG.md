@@ -5,6 +5,15 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.55.0-alpha] - 2026-12-24
+
+### 新增
+
+- **中心级 Agent 总览接口** `GET /api/v1/admin/agents`：一次返回全部网关下 Agent 的**轻量摘要**
+  （`agent_id` / `gateway_id` / `version` / `status` / `health` / `last_seen_at` / 机器身份），
+  用于 agentd 版本统计与按 agentd_id / IP / 主机名检索详情页，不再按网关 N+1 查询；
+  默认排除已归档网关下的 Agent（`?include_archived=true` 可全量返回）。
+
 ## [0.54.1-alpha] - 2026-12-23
 
 ### 修复
