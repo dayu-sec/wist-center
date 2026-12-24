@@ -3,7 +3,7 @@
 
 [package]
 name = "wist-center"
-version = "0.56.0" #@gxl:set(version)
+version = "0.57.0" #@gxl:set(version)
 edition = "2024"
 
 [dependencies]
@@ -37,8 +37,8 @@ wist-auth = { version = "0.5", features = ["credential", "envelope"] }
 
 # 程序访问凭据的**验证方**运行时：接收 wist-cred 经 mTLS 推来的摘要，本地验 token。
 # 与 wist-cred 的 `[push]` 契约同源；与上面的 wist-auth 版本必须一致。
-# 0.8：安全资源订阅（secret store）/ 宿主读取接口 / 缺钥与 unreadable 提示。
-wist-cred-peer = "0.8"
+# 0.9：安全资源集合定义表（`GET /api/v1/internal/secret-schema`）与 `Config::secret_schema`。
+wist-cred-peer = "0.9"
 # 凭据 listener 的 mTLS 握手（与 wist-cred-peer / wist-gwlinkd 同一份实现）：
 # 启动期就把证书读进来建好 `ServerConfig`，材料有问题直接拒绝启动。
 wist-pki = "0.1.2"
