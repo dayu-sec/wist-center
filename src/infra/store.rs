@@ -2482,7 +2482,17 @@ impl FileStore {
                 return Ok(None);
             };
             entry.leased_at = Some(now);
-            Ok(Some(entry.request.clone()))
+            let request = entry.request.clone();
+            // 租出即脱敏：请求里的维护码 / 请求体只留给领到的那一次长轮询，
+            // 不在中心共享存储里继续留存；保留 id 供回填 / 取消定位。
+            entry.request = crate::gateway_proxy::ProxyRequest {
+                id: request.id.clone(),
+                method: String::new(),
+                path: String::new(),
+                headers: Default::default(),
+                body_b64: String::new(),
+            };
+            Ok(Some(request))
         })?
     }
 
@@ -2491,12 +2501,26 @@ impl FileStore {
         request_id: &str,
         gateway_id: &str,
     ) -> Result<Option<ProxyResponse>, StoreError> {
+        // 响应只被管理面读取一次：读到后立刻删行，避免响应体（可能含敏感数据）滞留。
         let snapshot = self.load()?;
-        Ok(snapshot
-            .proxy_requests
-            .into_iter()
-            .find(|entry| entry.request.id == request_id && entry.gateway_id == gateway_id)
-            .and_then(|entry| entry.response))
+        let ready = snapshot.proxy_requests.iter().any(|entry| {
+            entry.request.id == request_id
+                && entry.gateway_id == gateway_id
+                && entry.response.is_some()
+        });
+        if !ready {
+            return Ok(None);
+        }
+        let response =
+            self.update(|snapshot| {
+                let Some(index) = snapshot.proxy_requests.iter().position(|entry| {
+                    entry.request.id == request_id && entry.gateway_id == gateway_id
+                }) else {
+                    return None;
+                };
+                snapshot.proxy_requests.remove(index).response
+            })?;
+        Ok(response)
     }
 
     pub fn complete_proxy_request(

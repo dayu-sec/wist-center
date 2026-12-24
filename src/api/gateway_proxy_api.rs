@@ -249,10 +249,16 @@ async fn admin_proxy_gateway_inner(
         return response;
     }
     let Some(code) = maintenance_code_for(&state, headers, &gateway_id) else {
+        let collection = &state.config.credentials.maintenance_secret_collection;
+        let source = if state.credentials.is_some() {
+            format!("secret collection {collection:?}")
+        } else {
+            "credentials integration is disabled".to_string()
+        };
         return ApiError::bad_request(
             codes::GATEWAY_PROXY_MAINTENANCE_CODE_REQUIRED,
             format!(
-                "missing {MAINTENANCE_HEADER} header and no shipped maintenance code for gateway {gateway_id}"
+                "missing {MAINTENANCE_HEADER} header and no shipped maintenance code for gateway {gateway_id} ({source})"
             ),
         )
         .into_response();
@@ -741,10 +747,16 @@ mod tests {
                 {
                     let response = ProxyResponse {
                         status: 200,
-                        headers: BTreeMap::from([(
-                            "content-type".to_string(),
-                            "application/json".to_string(),
-                        )]),
+                        headers: BTreeMap::from([
+                            ("content-type".to_string(), "application/json".to_string()),
+                            ("retry-after".to_string(), "3".to_string()),
+                            (
+                                "content-disposition".to_string(),
+                                "attachment; filename=\"agents.json\"".to_string(),
+                            ),
+                            ("set-cookie".to_string(), "session=hidden".to_string()),
+                            ("x-upstream-only".to_string(), "hidden".to_string()),
+                        ]),
                         body_b64: base64::engine::general_purpose::STANDARD
                             .encode(br#"{"agents":[]}"#),
                         error: None,
@@ -767,6 +779,7 @@ mod tests {
                     .method("GET")
                     .uri("/api/v1/admin/gateways/gw-001/proxy/api/v1/admin/agents")
                     .header(MAINTENANCE_HEADER, "wmg_test")
+                    .header(PROXY_CLIENT_HEADER, "admin:spoofed")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -787,6 +800,23 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("no-store")
         );
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("3")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-disposition")
+                .and_then(|value| value.to_str().ok()),
+            Some("attachment; filename=\"agents.json\"")
+        );
+        // 白名单之外的响应头（含 cookie）一律不透传。
+        assert!(response.headers().get("set-cookie").is_none());
+        assert!(response.headers().get("x-upstream-only").is_none());
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .expect("body");
@@ -799,6 +829,8 @@ mod tests {
             forwarded.headers.get("authorization").map(String::as_str),
             Some("Bearer wmg_test")
         );
+        // 浏览器伪造的代理客户端身份头不会被透传（只由中心按 admin 凭据写入）。
+        assert!(forwarded.headers.get(PROXY_CLIENT_HEADER).is_none());
         // handler 返回后 guard 会把排队项清掉（spawn 的 best-effort 清理）。
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(file_store.load().expect("load").proxy_requests.is_empty());
@@ -948,16 +980,19 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    #[test]
-    fn maintenance_code_falls_back_to_shipped_secret_and_header_wins() {
-        use crate::credentials::CredentialVerifier;
+    fn peer_with_shipped_secret(
+        tag: &str,
+        collection: &str,
+        key: &str,
+        code: &str,
+    ) -> Arc<wist_cred_peer::Peer> {
         use wist_cred_peer::{Config as PeerConfig, Peer};
 
         let dir = std::env::temp_dir().join(format!(
-            "wic-maintenance-secret-{}-{}",
+            "wic-maintenance-secret-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .expect("time")
                 .as_nanos()
         ));
@@ -972,18 +1007,69 @@ mod tests {
         for (index, chunk) in public_hex.as_bytes().chunks(2).enumerate() {
             public[index] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
         }
-        let aad = wist_auth::envelope::secret_aad("gateway-maintenance", "gw-001", "cek-1");
+        let aad = wist_auth::envelope::secret_aad(collection, key, "cek-1");
         let envelope = wist_auth::envelope::encrypt(
-            b"wmg_shipped",
+            code.as_bytes(),
             &aad,
             &[wist_auth::envelope::RecipientKey::new(kid, public)],
         )
         .expect("encrypt");
         peer.secret_store()
             .expect("secret store")
-            .apply("gateway-maintenance", "gw-001", 1, "cek-1", &envelope)
+            .apply(collection, key, 1, "cek-1", &envelope)
             .expect("apply");
+        peer
+    }
 
+    /// 模拟网关侧：领走请求、回填给定响应，返回被转发的请求。
+    async fn exchange_with_gateway(
+        state: &ApiState,
+        maintenance: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        respond: impl FnOnce() -> ProxyResponse + Send + 'static,
+    ) -> (Response, ProxyRequest) {
+        let store = state.store.clone();
+        let gateway_task = tokio::spawn(async move {
+            loop {
+                if let Some(request) = store.lease_proxy_request("gw-001").await.expect("lease") {
+                    let response = respond();
+                    assert!(
+                        store
+                            .complete_proxy_request(&request.id, "gw-001", &response)
+                            .await
+                            .expect("complete")
+                    );
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/gateways/gw-001/proxy/api/v1/admin/agents");
+        if let Some(code) = maintenance {
+            builder = builder.header(MAINTENANCE_HEADER, code);
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = crate::api::router_for(state.clone())
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), gateway_task)
+            .await
+            .expect("gateway task timed out")
+            .expect("gateway task");
+        (response, forwarded)
+    }
+
+    #[test]
+    fn maintenance_code_falls_back_to_shipped_secret_and_header_wins() {
+        use crate::credentials::CredentialVerifier;
+
+        let peer =
+            peer_with_shipped_secret("fallback", "gateway-maintenance", "gw-001", "wmg_shipped");
         let mut state = test_state();
         state.credentials = Some(CredentialVerifier::new(peer));
 
@@ -1000,5 +1086,178 @@ mod tests {
             maintenance_code_for(&state, &headers, "gw-001").as_deref(),
             Some("wmg_header")
         );
+    }
+
+    #[tokio::test]
+    async fn admin_proxy_hosted_console_uses_shipped_code_and_client_fingerprint() {
+        use crate::credentials::CredentialVerifier;
+
+        let peer =
+            peer_with_shipped_secret("hosted", "gateway-maintenance", "gw-001", "wmg_shipped");
+        let (mut state, _) = test_state_with_store();
+        state.config.admin_token_hash = Some(crate::infra::sha256_hex("center-admin-token"));
+        state.config.credentials.enabled = true;
+        state.credentials = Some(CredentialVerifier::new(peer));
+
+        let (response, forwarded) = exchange_with_gateway(
+            &state,
+            None,
+            &[
+                ("authorization", "Bearer center-admin-token"),
+                (PROXY_CLIENT_HEADER, "admin:spoofed"),
+            ],
+            || ProxyResponse {
+                status: 200,
+                headers: BTreeMap::from([(
+                    "content-type".to_string(),
+                    "application/json".to_string(),
+                )]),
+                body_b64: base64::engine::general_purpose::STANDARD.encode(b"{}"),
+                error: None,
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // 托管模式：不要求浏览器带维护码；中心从安全资源取并覆盖 Authorization。
+        assert_eq!(
+            forwarded.headers.get("authorization").map(String::as_str),
+            Some("Bearer wmg_shipped")
+        );
+        let fingerprint = crate::infra::sha256_hex("center-admin-token");
+        let expected_client = format!("admin:{}", &fingerprint[..16]);
+        assert_eq!(
+            forwarded
+                .headers
+                .get(PROXY_CLIENT_HEADER)
+                .map(String::as_str),
+            Some(expected_client.as_str())
+        );
+        // 中心 admin token 不得转发给网关。
+        assert!(
+            !forwarded
+                .headers
+                .values()
+                .any(|value| value.contains("center-admin-token"))
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_proxy_missing_maintenance_code_error_names_collection_and_gateway() {
+        use crate::credentials::CredentialVerifier;
+
+        let peer =
+            peer_with_shipped_secret("missing", "gateway-maintenance", "gw-other", "wmg_other");
+        let (mut state, file_store) = test_state_with_store();
+        state.config.admin_token_hash = Some(crate::infra::sha256_hex("center-admin-token"));
+        state.config.credentials.enabled = true;
+        state.credentials = Some(CredentialVerifier::new(peer));
+
+        let response = crate::api::router_for(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/admin/gateways/gw-001/proxy/api/v1/admin/agents")
+                    .header("authorization", "Bearer center-admin-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            json["error"]["code"],
+            codes::GATEWAY_PROXY_MAINTENANCE_CODE_REQUIRED
+        );
+        let message = json["error"]["message"].as_str().expect("message");
+        assert!(message.contains("gw-001"), "{message}");
+        assert!(message.contains("gateway-maintenance"), "{message}");
+        assert!(file_store.load().expect("load").proxy_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_proxy_passes_through_gateway_401_with_marker() {
+        let state = test_state();
+        let (response, _) =
+            exchange_with_gateway(&state, Some("wmg_test"), &[], || ProxyResponse {
+                status: 401,
+                headers: BTreeMap::from([(
+                    "content-type".to_string(),
+                    "application/json".to_string(),
+                )]),
+                body_b64: base64::engine::general_purpose::STANDARD
+                    .encode(br#"{"error":{"code":"admin_credential_revoked"}}"#),
+                error: None,
+            })
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-wist-proxy-upstream")
+                .and_then(|value| value.to_str().ok()),
+            Some("gateway")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert_eq!(
+            &body[..],
+            br#"{"error":{"code":"admin_credential_revoked"}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_proxy_maps_gateway_transport_errors_to_502() {
+        for (tag, respond) in [
+            (
+                "error",
+                ProxyResponse {
+                    status: 502,
+                    headers: BTreeMap::new(),
+                    body_b64: String::new(),
+                    error: Some("gateway request failed: connect refused".to_string()),
+                },
+            ),
+            (
+                "bad-body",
+                ProxyResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body_b64: "not-base64!".to_string(),
+                    error: None,
+                },
+            ),
+        ] {
+            let state = test_state();
+            let (response, _) =
+                exchange_with_gateway(&state, Some("wmg_test"), &[], move || ProxyResponse {
+                    status: respond.status,
+                    headers: respond.headers.clone(),
+                    body_b64: respond.body_b64.clone(),
+                    error: respond.error.clone(),
+                })
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{tag}");
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(
+                json["error"]["code"],
+                codes::GATEWAY_PROXY_UPSTREAM_ERROR,
+                "{tag}"
+            );
+        }
     }
 }

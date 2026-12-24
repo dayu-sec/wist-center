@@ -2073,29 +2073,65 @@ impl Store for PgStore {
         &self,
         gateway_id: &str,
     ) -> Result<Option<ProxyRequest>, StoreError> {
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(
-            "UPDATE gateway_proxy_requests SET leased_at = NOW() \
-              WHERE request_id = ( \
-                    SELECT request_id FROM gateway_proxy_requests \
-                     WHERE gateway_id = $1 \
-                       AND response IS NULL \
-                       AND leased_at IS NULL \
-                       AND created_at > NOW() - ($2::bigint * INTERVAL '1 second') \
-                     ORDER BY created_at \
-                     FOR UPDATE SKIP LOCKED \
-                     LIMIT 1) \
-             RETURNING payload",
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .source_raw_err(StoreReason::Sql, "begin proxy lease")?;
+        // 长轮询也顺带清过期行：不依赖下一次入队，避免异常退出留下的行长期滞留。
+        sqlx::query(
+            "DELETE FROM gateway_proxy_requests \
+              WHERE created_at < NOW() - ($1::bigint * INTERVAL '1 second')",
+        )
+        .bind(PENDING_TTL_SECONDS)
+        .execute(&mut *tx)
+        .await
+        .source_raw_err(StoreReason::Sql, "prune expired proxy requests")?;
+        let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT request_id, payload FROM gateway_proxy_requests \
+              WHERE gateway_id = $1 \
+                AND response IS NULL \
+                AND leased_at IS NULL \
+                AND created_at > NOW() - ($2::bigint * INTERVAL '1 second') \
+              ORDER BY created_at \
+              FOR UPDATE SKIP LOCKED \
+              LIMIT 1",
         )
         .bind(gateway_id)
         .bind(PENDING_TTL_SECONDS)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .source_raw_err(StoreReason::Sql, "lease proxy request")?;
-        row.map(|(payload,)| {
-            serde_json::from_value(payload)
-                .source_err(StoreReason::Json, "deserialize proxy request")
-        })
-        .transpose()
+        let Some((request_id, payload)) = row else {
+            tx.commit()
+                .await
+                .source_raw_err(StoreReason::Sql, "commit proxy lease")?;
+            return Ok(None);
+        };
+        // 租出即脱敏：维护码 / 请求体只留在内存里的这次返回，
+        // 不继续落在共享库的 payload 列；保留 id 供回填 / 取消定位。
+        sqlx::query(
+            "UPDATE gateway_proxy_requests \
+                SET leased_at = NOW(), \
+                    payload = jsonb_build_object( \
+                        'id', payload->'id', \
+                        'method', '', \
+                        'path', '', \
+                        'headers', '{}'::jsonb, \
+                        'body_b64', '' \
+                    ) \
+              WHERE request_id = $1",
+        )
+        .bind(&request_id)
+        .execute(&mut *tx)
+        .await
+        .source_raw_err(StoreReason::Sql, "redact proxy request")?;
+        tx.commit()
+            .await
+            .source_raw_err(StoreReason::Sql, "commit proxy lease")?;
+        serde_json::from_value(payload)
+            .source_err(StoreReason::Json, "deserialize proxy request")
+            .map(Some)
     }
 
     async fn poll_proxy_response(
@@ -2103,16 +2139,18 @@ impl Store for PgStore {
         request_id: &str,
         gateway_id: &str,
     ) -> Result<Option<ProxyResponse>, StoreError> {
-        let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
-            "SELECT response FROM gateway_proxy_requests \
-              WHERE request_id = $1 AND gateway_id = $2",
+        // 响应只读一次：读到即删行，避免响应体（可能含敏感数据）滞留库里。
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "DELETE FROM gateway_proxy_requests \
+              WHERE request_id = $1 AND gateway_id = $2 AND response IS NOT NULL \
+              RETURNING response",
         )
         .bind(request_id)
         .bind(gateway_id)
         .fetch_optional(&self.pool)
         .await
         .source_raw_err(StoreReason::Sql, "poll proxy response")?;
-        let Some((Some(response),)) = row else {
+        let Some((response,)) = row else {
             return Ok(None);
         };
         serde_json::from_value(response)

@@ -16,11 +16,15 @@
 //! `server.server_cert_path` 不是同一张（中心的 CA 不被 cred 信任）。
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
-use wist_cred_peer::{Config as PeerConfig, Peer};
+use wist_cred_peer::{
+    Config as PeerConfig, Peer, SECRET_SCHEMA_VERSION, SecretSchema, SecretSchemaCollection,
+};
 
-use crate::config::CenterConfig;
+use crate::config::{CenterConfig, CredentialsConfig};
+use crate::infra::Store;
 
 /// 已装配好的凭据服务：listener 地址 + 已建好的 mTLS 配置 + 摘要表。
 ///
@@ -93,7 +97,8 @@ pub fn build(config: &CenterConfig) -> Result<Option<CredentialService>, String>
             .secret_store(
                 credentials.secrets_store_path.clone(),
                 credentials.secrets_key_path.clone(),
-            );
+            )
+            .secret_schema(credentials.secret_schema_path.clone());
     for issuer in &credentials.allowed_issuers {
         peer_config = peer_config.allow_issuer(issuer.clone());
     }
@@ -134,6 +139,124 @@ pub fn build(config: &CenterConfig) -> Result<Option<CredentialService>, String>
     }
 
     Ok(Some(CredentialService { peer, listen, tls }))
+}
+
+/// 网关维护码集合的展示名（只用于页面展示；集合的稳定标识仍是 key）。
+pub const MAINTENANCE_SECRET_DISPLAY_NAME: &str = "网关维护码";
+
+/// 集合定义表刷新周期（秒）：网关列表变化后最多延迟这么久被 cred 看到。
+pub const SECRET_SCHEMA_REFRESH_SECONDS: u64 = 30;
+
+/// 网关 ID 同时是安全资源条目 key：必须满足 key 命名规则才能进定义表。
+///
+/// 历史数据 / 手输网关名可能带空格或中文；一条非法 key 会让整份定义表校验失败，
+/// 所以生成时按 key 规则过滤，避免一个坏网关拖垮全部网关的定义表。
+fn secret_item_key_valid(gateway_id: &str) -> bool {
+    wist_auth::envelope::validate_secret_name(gateway_id).is_ok()
+}
+
+/// 构造本期期望的定义表：一个维护码集合，条目 key = 未归档网关的 `gateway_id`。
+pub fn maintenance_schema<I, S>(collection: &str, gateway_ids: I, now: i64) -> SecretSchema
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut items: Vec<String> = gateway_ids
+        .into_iter()
+        .map(|id| id.into().trim().to_string())
+        .filter(|id| secret_item_key_valid(id))
+        .collect();
+    items.sort();
+    items.dedup();
+    SecretSchema {
+        version: SECRET_SCHEMA_VERSION,
+        generated_at: now,
+        collections: vec![SecretSchemaCollection {
+            key: collection.trim().to_string(),
+            display_name: Some(MAINTENANCE_SECRET_DISPLAY_NAME.to_string()),
+            items,
+        }],
+    }
+}
+
+/// 按当前存储的网关列表刷新定义表；内容没变时不重写（避免 revision 抖动）。
+///
+/// 返回 `Ok(true)` 表示文件被更新，`Ok(false)` 表示内容未变、保持原文件。
+pub async fn refresh_secret_schema(
+    store: &dyn Store,
+    config: &CenterConfig,
+) -> Result<bool, String> {
+    refresh_secret_schema_for(store, &config.credentials).await
+}
+
+async fn refresh_secret_schema_for(
+    store: &dyn Store,
+    credentials: &CredentialsConfig,
+) -> Result<bool, String> {
+    if !credentials.enabled {
+        return Ok(false);
+    }
+    let gateways = store
+        .list_gateways()
+        .await
+        .map_err(|error| format!("list gateways: {error}"))?;
+    let mut gateway_ids = Vec::new();
+    let mut skipped = Vec::new();
+    for gateway in gateways
+        .into_iter()
+        .filter(|gateway| gateway.archived_at.is_none())
+    {
+        let id = gateway.gateway_id.trim();
+        if secret_item_key_valid(id) {
+            gateway_ids.push(id.to_string());
+        } else {
+            skipped.push(gateway.gateway_id);
+        }
+    }
+    if !skipped.is_empty() {
+        skipped.sort();
+        log::warn!(
+            "secret schema: ignoring {} gateway id(s) that are not valid secret keys: {skipped:?}",
+            skipped.len()
+        );
+    }
+    let schema = maintenance_schema(
+        &credentials.maintenance_secret_collection,
+        gateway_ids,
+        chrono::Utc::now().timestamp(),
+    );
+    write_schema_if_changed(&credentials.secret_schema_path, &schema)
+}
+
+/// 只有在规范化的集合内容变化时才写文件；写入走临时文件 + rename。
+fn write_schema_if_changed(path: &Path, schema: &SecretSchema) -> Result<bool, String> {
+    let next = schema
+        .clone()
+        .normalize()
+        .map_err(|error| format!("invalid generated secret schema: {error}"))?;
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(existing) = serde_json::from_str::<SecretSchema>(&text)
+        && let Ok(existing) = existing.normalize()
+        && existing.version == next.version
+        && existing.collections == next.collections
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create secret schema dir {}: {error}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(&next)
+        .map_err(|error| format!("serialize secret schema: {error}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)
+        .map_err(|error| format!("write secret schema {}: {error}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|error| format!("rename secret schema {}: {error}", path.display()))?;
+    Ok(true)
 }
 
 fn require_path(
@@ -252,5 +375,178 @@ mod tests {
         let path = temp_file("missing-optional", None);
         let keys = load_issuer_keys(&path, false).expect("tolerated");
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn maintenance_schema_sorts_dedupes_and_filters_blank_gateway_ids() {
+        let schema = maintenance_schema(
+            " gateway-maintenance ",
+            ["gw-002", "gw-001", "gw-002", "", "  "],
+            100,
+        );
+        let schema = schema.normalize().expect("normalize");
+        assert_eq!(schema.collections.len(), 1);
+        assert_eq!(schema.collections[0].key, "gateway-maintenance");
+        assert_eq!(
+            schema.collections[0].display_name.as_deref(),
+            Some(MAINTENANCE_SECRET_DISPLAY_NAME)
+        );
+        assert_eq!(schema.collections[0].items, vec!["gw-001", "gw-002"]);
+    }
+
+    #[test]
+    fn maintenance_schema_filters_gateway_ids_that_cannot_be_secret_keys() {
+        let long_id = "g".repeat(129);
+        let schema = maintenance_schema(
+            "gateway-maintenance",
+            [
+                "gw-ok",
+                "网关一",
+                "gw with space",
+                "..",
+                long_id.as_str(),
+                "gw-ok2",
+            ],
+            100,
+        );
+        let schema = schema.normalize().expect("normalize");
+        assert_eq!(schema.collections[0].items, vec!["gw-ok", "gw-ok2"]);
+    }
+
+    #[tokio::test]
+    async fn refresh_secret_schema_tracks_active_gateways_without_churn() {
+        use crate::infra::FileStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wist-center-secret-schema-refresh-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let store = FileStore::new(dir.join("store.json"));
+        store.create_gateway("gw-002", "").expect("create gw-002");
+        store.create_gateway("gw-001", "").expect("create gw-001");
+        store
+            .create_gateway("gw with space", "")
+            .expect("create invalid");
+        store
+            .create_gateway("gw-archived", "")
+            .expect("create archived");
+        store
+            .set_gateway_archived("gw-archived", Some(wist_control::types::DateTime::now()))
+            .expect("archive");
+
+        let schema_path = dir.join("state/secret-schema.json");
+        let mut credentials = CredentialsConfig {
+            enabled: true,
+            secret_schema_path: schema_path.clone(),
+            ..CredentialsConfig::default()
+        };
+        assert!(
+            refresh_secret_schema_for(&store, &credentials)
+                .await
+                .expect("first refresh")
+        );
+        let stored: SecretSchema =
+            serde_json::from_str(&std::fs::read_to_string(&schema_path).expect("read schema"))
+                .expect("parse schema");
+        assert_eq!(stored.collections[0].key, "gateway-maintenance");
+        assert_eq!(
+            stored.collections[0].display_name.as_deref(),
+            Some(MAINTENANCE_SECRET_DISPLAY_NAME)
+        );
+        assert_eq!(stored.collections[0].items, vec!["gw-001", "gw-002"]);
+
+        // 网关列表没变：不重写（generated_at 保持不变，revision 不抖）。
+        assert!(
+            !refresh_secret_schema_for(&store, &credentials)
+                .await
+                .expect("second refresh")
+        );
+        let again: SecretSchema =
+            serde_json::from_str(&std::fs::read_to_string(&schema_path).expect("read schema"))
+                .expect("parse schema");
+        assert_eq!(again.generated_at, stored.generated_at);
+
+        // 新增网关：重写并包含新条目。
+        store.create_gateway("gw-003", "").expect("create gw-003");
+        assert!(
+            refresh_secret_schema_for(&store, &credentials)
+                .await
+                .expect("third refresh")
+        );
+        let stored: SecretSchema =
+            serde_json::from_str(&std::fs::read_to_string(&schema_path).expect("read schema"))
+                .expect("parse schema");
+        assert_eq!(
+            stored.collections[0].items,
+            vec!["gw-001", "gw-002", "gw-003"]
+        );
+
+        // 关闭凭据面：不生成 / 不改文件。
+        let disabled_path = dir.join("state/disabled-schema.json");
+        credentials.enabled = false;
+        credentials.secret_schema_path = disabled_path.clone();
+        assert!(
+            !refresh_secret_schema_for(&store, &credentials)
+                .await
+                .expect("disabled refresh")
+        );
+        assert!(!disabled_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_file_is_rewritten_only_when_collections_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-center-secret-schema-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let path = dir.join("secret-schema.json");
+        let first = maintenance_schema("gateway-maintenance", ["gw-001"], 10);
+        assert!(write_schema_if_changed(&path, &first).expect("first write"));
+
+        // 只有 generated_at 变化、集合内容没变：不重写，revision 保持稳定。
+        let same = maintenance_schema("gateway-maintenance", ["gw-001"], 20);
+        assert!(!write_schema_if_changed(&path, &same).expect("same"));
+        let stored: SecretSchema =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        assert_eq!(stored.generated_at, 10);
+
+        // 条目变更：重写。
+        let changed = maintenance_schema("gateway-maintenance", ["gw-001", "gw-002"], 30);
+        assert!(write_schema_if_changed(&path, &changed).expect("changed"));
+        let stored: SecretSchema =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        assert_eq!(stored.collections[0].items, vec!["gw-001", "gw-002"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_file_is_recreated_when_existing_file_is_corrupt_or_empty_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-center-secret-schema-corrupt-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let path = dir.join("secret-schema.json");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(&path, "not json").expect("write corrupt");
+        let empty = maintenance_schema("gateway-maintenance", Vec::<String>::new(), 10);
+        assert!(write_schema_if_changed(&path, &empty).expect("rewrite corrupt"));
+        let stored: SecretSchema =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+                .expect("parse rewritten");
+        assert_eq!(stored.collections.len(), 1);
+        assert!(stored.collections[0].items.is_empty());
+        // 内容是空列表→同一份内容不重复写。
+        assert!(!write_schema_if_changed(&path, &empty).expect("same empty"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

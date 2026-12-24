@@ -117,7 +117,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.join("store.json")));
-        let req = request("req-1");
+        let mut req = request("req-1");
+        req.headers
+            .insert("authorization".to_string(), "Bearer wmg_secret".to_string());
 
         store
             .enqueue_proxy_request(
@@ -134,6 +136,16 @@ mod tests {
             .expect("lease")
             .expect("queued request");
         assert_eq!(leased.id, "req-1");
+        assert_eq!(
+            leased.headers.get("authorization").map(String::as_str),
+            Some("Bearer wmg_secret")
+        );
+        // 租出后存储里的请求体已脱敏（不长期留存维护码）。
+        let stored = FileStore::new(dir.join("store.json")).load().expect("load");
+        assert_eq!(stored.proxy_requests.len(), 1);
+        assert_eq!(stored.proxy_requests[0].request.id, "req-1");
+        assert!(stored.proxy_requests[0].request.headers.is_empty());
+        assert!(stored.proxy_requests[0].request.body_b64.is_empty());
         // 已租出的请求不会被再次租出去。
         assert!(
             store
@@ -167,6 +179,21 @@ mod tests {
             .expect("poll")
             .expect("response");
         assert_eq!(got.status, 201);
+        // 响应只读一次：读完即删行，不把响应体留在共享存储里。
+        assert!(
+            FileStore::new(dir.join("store.json"))
+                .load()
+                .expect("load")
+                .proxy_requests
+                .is_empty()
+        );
+        assert!(
+            store
+                .poll_proxy_response("req-1", "gw-1")
+                .await
+                .expect("second poll")
+                .is_none()
+        );
 
         // cancel 清掉排队请求。
         let req2 = request("req-2");

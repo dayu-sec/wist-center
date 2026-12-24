@@ -91,6 +91,38 @@ async fn run_main() -> Result<(), Box<dyn Error + Send + Sync>> {
     );
     let gateway_ca_pem = gateway_ca.ca_certificate_pem().to_string();
 
+    // 集合定义表：中心是主订阅者，按网关列表生成期望的集合 / 条目 key，
+    // 内嵌的 cred-peer 经 mTLS 供 cred 拉取（启动前先写一次，之后周期刷新）。
+    if config.credentials.enabled {
+        if let Err(error) =
+            wist_center::credentials::refresh_secret_schema(store.as_ref(), &config).await
+        {
+            log::error!("secret schema initial refresh failed: {error}");
+        }
+        let schema_store = store.clone();
+        let schema_config = config.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+                wist_center::credentials::SECRET_SCHEMA_REFRESH_SECONDS,
+            ));
+            // 第一个 tick 立即触发，但启动前已经刷新过一次，跳过它。
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match wist_center::credentials::refresh_secret_schema(
+                    schema_store.as_ref(),
+                    &schema_config,
+                )
+                .await
+                {
+                    Ok(true) => log::info!("secret schema updated from gateway list"),
+                    Ok(false) => {}
+                    Err(error) => log::warn!("secret schema refresh failed: {error}"),
+                }
+            }
+        });
+    }
+
     // 程序访问凭据（`[credentials]`）：启用时起**独立的内网 mTLS listener**，
     // 接收 wist-cred 推来的摘要；同时把验证器交给管理面做 Bearer 鉴权。
     let credential_service = wist_center::credentials::build(&config)

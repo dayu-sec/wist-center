@@ -108,6 +108,8 @@ const DEFAULT_CREDENTIALS_ADMIN_ROLES: &[&str] = &["admin"];
 /// 安全资源密文缓存与订阅者私钥（缺省与 `credentials.json` 同目录）。
 const DEFAULT_CREDENTIALS_SECRETS_STORE_PATH: &str = "state/secrets.json";
 const DEFAULT_CREDENTIALS_SECRETS_KEY_PATH: &str = "state/secret.key";
+/// 集合定义表落点（由 center 生成、cred 拉取）；缺省与 `credentials.json` 同目录。
+const DEFAULT_SECRET_SCHEMA_FILE_NAME: &str = "secret-schema.json";
 /// 网关维护码所在的安全资源集合名（条目 key = gateway_id）。
 const DEFAULT_MAINTENANCE_SECRET_COLLECTION: &str = "gateway-maintenance";
 /// 开放面接受的角色（与 `api::open_auth` 同口径）：`api` 是主名，
@@ -294,6 +296,8 @@ pub struct CredentialsConfig {
     /// 启用 `[credentials]` 后宿主即可通过内嵌的 `Peer` 读取内存中的解密结果。
     pub secrets_store_path: PathBuf,
     pub secrets_key_path: PathBuf,
+    /// 集合定义表文件落点：center 生成、内嵌 peer 经 `GET /api/v1/internal/secret-schema` 暴露。
+    pub secret_schema_path: PathBuf,
     /// 网关维护码所在的安全资源集合名（条目 key = gateway_id）。
     pub maintenance_secret_collection: String,
 }
@@ -325,6 +329,7 @@ impl Default for CredentialsConfig {
             trust_anchors: Vec::new(),
             secrets_store_path: PathBuf::from(DEFAULT_CREDENTIALS_SECRETS_STORE_PATH),
             secrets_key_path: PathBuf::from(DEFAULT_CREDENTIALS_SECRETS_KEY_PATH),
+            secret_schema_path: PathBuf::from("state").join(DEFAULT_SECRET_SCHEMA_FILE_NAME),
             maintenance_secret_collection: DEFAULT_MAINTENANCE_SECRET_COLLECTION.to_string(),
         }
     }
@@ -670,6 +675,8 @@ struct RawCredentialsConfig {
     /// 安全资源密文缓存 / 私钥路径（缺省 = `store_path` 同目录）。
     secrets_store_path: Option<String>,
     secrets_key_path: Option<String>,
+    /// 集合定义表路径（缺省 = `store_path` 同目录的 `secret-schema.json`）。
+    secret_schema_path: Option<String>,
     /// 网关维护码所在集合名（缺省 `gateway-maintenance`）。
     maintenance_secret_collection: Option<String>,
 }
@@ -1140,6 +1147,8 @@ fn normalize_credentials(
         path(raw.secrets_store_path).unwrap_or_else(|| store_path.with_file_name("secrets.json"));
     let secrets_key_path =
         path(raw.secrets_key_path).unwrap_or_else(|| store_path.with_file_name("secret.key"));
+    let secret_schema_path = path(raw.secret_schema_path)
+        .unwrap_or_else(|| store_path.with_file_name(DEFAULT_SECRET_SCHEMA_FILE_NAME));
     Ok(CredentialsConfig {
         enabled: raw.enabled.unwrap_or(defaults.enabled),
         listen_addr: normalize_optional(raw.listen_addr),
@@ -1171,6 +1180,7 @@ fn normalize_credentials(
             .collect(),
         secrets_store_path,
         secrets_key_path,
+        secret_schema_path,
         maintenance_secret_collection: raw
             .maintenance_secret_collection
             .filter(|value| !value.trim().is_empty())
@@ -3029,6 +3039,10 @@ hmac_secret = "hmac"
         assert_eq!(
             config.credentials.store_path,
             path.parent().unwrap().join("state/credentials.json")
+        );
+        assert_eq!(
+            config.credentials.secret_schema_path,
+            path.parent().unwrap().join("state/secret-schema.json")
         );
         // `grants_admin`：admin 角色进管理面，read 角色只能读。
         assert!(config.credentials.grants_admin(&["admin".to_string()]));
