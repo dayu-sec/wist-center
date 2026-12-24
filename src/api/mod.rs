@@ -90,16 +90,16 @@ use admin_ops::{
     admin_cancel_job, admin_create_gateway_instance, admin_create_upgrade_plan,
     admin_delete_upgrade_plan, admin_dispatch_global_policy, admin_get_agent_history,
     admin_get_gateway_history, admin_get_gateway_initial_config, admin_get_gateway_uptime,
-    admin_get_job, admin_get_release_job, admin_latest_bind_command, admin_list_gateway_agents,
-    admin_list_gateway_binding_history, admin_list_gateway_instances, admin_list_gateway_lifecycle,
-    admin_list_gateway_status, admin_list_jobs, admin_list_package_sources,
-    admin_list_release_jobs, admin_list_releases, admin_list_upgrade_plans,
-    admin_package_source_latest, admin_publish_release, admin_publish_release_batch,
-    admin_release_gateway_wp_ins_id, admin_resolve_cos, admin_resolve_github_release,
-    admin_resolve_hub, admin_retry_upgrade_plan, admin_rotate_gateway_link_token,
-    admin_set_gateway_archived, admin_set_gateway_quarantined, admin_set_release_status,
-    admin_set_upgrade_plan_archived, admin_show_gateway_status, admin_view_gateway_list,
-    admin_view_upgrade_plan,
+    admin_get_job, admin_get_release_job, admin_latest_bind_command, admin_list_agents,
+    admin_list_gateway_agents, admin_list_gateway_binding_history, admin_list_gateway_instances,
+    admin_list_gateway_lifecycle, admin_list_gateway_status, admin_list_jobs,
+    admin_list_package_sources, admin_list_release_jobs, admin_list_releases,
+    admin_list_upgrade_plans, admin_package_source_latest, admin_publish_release,
+    admin_publish_release_batch, admin_release_gateway_wp_ins_id, admin_resolve_cos,
+    admin_resolve_github_release, admin_resolve_hub, admin_retry_upgrade_plan,
+    admin_rotate_gateway_link_token, admin_set_gateway_archived, admin_set_gateway_quarantined,
+    admin_set_release_status, admin_set_upgrade_plan_archived, admin_show_gateway_status,
+    admin_view_gateway_list, admin_view_upgrade_plan,
 };
 use atlas_data::{get_atlas_snapshot, get_gateway_atlas_snapshot, put_atlas_snapshot};
 use gateway_ops::{
@@ -660,6 +660,8 @@ pub fn router_for(state: ApiState) -> Router {
             "/api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/history",
             get(admin_get_agent_history),
         )
+        // 管理面：全中心 Agent 状态列表（总览页：版本分布 + 按 agentd_id / IP / 主机名定位）
+        .route("/api/v1/admin/agents", get(admin_list_agents))
         // 管理面：某 gateway 下的 Agent 状态列表
         .route(
             "/api/v1/admin/gateways/{gateway_id}/agents",

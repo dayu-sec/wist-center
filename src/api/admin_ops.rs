@@ -1,6 +1,7 @@
 // 管理面接口：网关创建 + 列表聚合 / 状态卡片列表 / 单网关状态。
 // 数据来自 center store（ReceiveGatewayStatusReport 落库的最新状态）。
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::{
@@ -3282,6 +3283,86 @@ pub async fn admin_list_gateway_binding_history(
         }
     };
     Json(events).into_response()
+}
+
+/// 中心级 Agent 总览的**轻量**条目：不带 `data_manifest` / `investigations` / 运行态，
+/// 避免总览页每 10s 轮询把每台机器的完整清单都拉一遍。
+#[derive(Debug, serde::Serialize)]
+pub struct AdminAgentSummary {
+    pub agent_id: String,
+    pub gateway_id: String,
+    pub instance_id: String,
+    pub version: String,
+    pub status: String,
+    pub health: String,
+    pub last_seen_at: DateTime,
+    pub node_id: Option<String>,
+    pub hostname: Option<String>,
+    pub ip_addresses: Option<Vec<String>>,
+}
+
+/// 查询中心全部 Agent 状态：GET /api/v1/admin/agents。
+///
+/// 给中心「Agent 总览」页用：一次取全量摘要（含 `gateway_id`），用于版本分布统计与
+/// 按 agentd_id / IP / 主机名定位详情页，避免按网关 N+1 查询。默认排除已归档网关下的 Agent，
+/// 与网关默认视图口径一致；`?include_archived=true` 时全量返回。
+pub async fn admin_list_agents(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    client: PeerConnectInfo,
+    ApiQuery(query): ApiQuery<IncludeArchivedQuery>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let archived: HashSet<String> = if query.include_archived {
+        HashSet::new()
+    } else {
+        match state.store.list_gateways().await {
+            Ok(gateways) => gateways
+                .into_iter()
+                .filter(|gateway| gateway.archived_at.is_some())
+                .map(|gateway| gateway.gateway_id)
+                .collect(),
+            Err(err) => {
+                return super::error::internal_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    super::codes::GATEWAY_STORE_UNAVAILABLE,
+                    "failed to load gateway store",
+                    err.display_chain(),
+                );
+            }
+        }
+    };
+    let agents = match state.store.list_agents().await {
+        Ok(agents) => agents,
+        Err(err) => {
+            return super::error::internal_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                super::codes::GATEWAY_AGENTS_LOAD_FAILED,
+                "failed to load agents",
+                err.display_chain(),
+            );
+        }
+    };
+    let views: Vec<AdminAgentSummary> = agents
+        .into_iter()
+        .filter(|agent| !archived.contains(&agent.gateway_id))
+        .map(|agent| AdminAgentSummary {
+            agent_id: agent.agent_id,
+            gateway_id: agent.gateway_id,
+            instance_id: agent.instance_id,
+            version: agent.version,
+            status: agent.status,
+            health: agent.health,
+            last_seen_at: agent.last_seen_at,
+            node_id: agent.node_id,
+            hostname: agent.hostname,
+            ip_addresses: agent.ip_addresses,
+        })
+        .collect();
+    Json(views).into_response()
 }
 
 /// 查询某 gateway 下的 Agent 状态：GET /api/v1/admin/gateways/:gateway_id/agents。
@@ -8907,6 +8988,94 @@ mod tests {
         let compat = &body[0]["compatibility"];
         assert_eq!(compat["current"]["wist-gwlinkd"], "0.20.0", "{compat}");
         assert_eq!(compat["status"], "ok", "{compat}");
+    }
+
+    /// 中心级 Agent 列表：一次返回全部网关下的 Agent（带 gateway_id，供总览页统计与定位）。
+    #[tokio::test]
+    async fn admin_lists_all_agents_across_gateways() {
+        let state = test_state();
+        let mk = |gateway_id: &str, agent_id: &str, version: &str, hostname: &str, ip: &str| {
+            crate::infra::StoredAgent {
+                agent_id: agent_id.to_string(),
+                gateway_id: gateway_id.to_string(),
+                instance_id: format!("inst-{agent_id}"),
+                version: version.to_string(),
+                status: "online".to_string(),
+                health: "healthy".to_string(),
+                memory_bytes: None,
+                cpu_percent: None,
+                admin_latency_ms: None,
+                last_seen_at: DateTime::now(),
+                node_id: None,
+                hostname: Some(hostname.to_string()),
+                ip_addresses: Some(vec![ip.to_string()]),
+                data_manifest: None,
+                investigations: Vec::new(),
+                investigation_runtime: None,
+            }
+        };
+        state
+            .store
+            .upsert_agent_status(
+                "gw-001",
+                &[mk(
+                    "gw-001",
+                    "agent-1",
+                    "0.4.0",
+                    "host-1",
+                    "en0 192.168.1.5/24",
+                )],
+            )
+            .await
+            .expect("seed gw-001");
+        state
+            .store
+            .upsert_agent_status(
+                "gw-002",
+                &[mk(
+                    "gw-002",
+                    "agent-2",
+                    "0.3.2",
+                    "host-2",
+                    "eth0 10.0.0.8/24",
+                )],
+            )
+            .await
+            .expect("seed gw-002");
+
+        let app = super::super::router_for(state.clone());
+        let (status, body) = get_json(&app, "/api/v1/admin/agents").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body.as_array().expect("agents array");
+        assert_eq!(items.len(), 2, "{body}");
+        assert!(items.iter().any(|item| {
+            item["gateway_id"] == "gw-001"
+                && item["agent_id"] == "agent-1"
+                && item["version"] == "0.4.0"
+                && item["hostname"] == "host-1"
+                && item["ip_addresses"][0] == "en0 192.168.1.5/24"
+                && item.get("data_manifest").is_none()
+        }));
+        assert!(items.iter().any(|item| {
+            item["gateway_id"] == "gw-002"
+                && item["agent_id"] == "agent-2"
+                && item["version"] == "0.3.2"
+        }));
+
+        // 已归档网关下的 Agent 默认不计入总览；显式 include_archived 才返回。
+        state
+            .store
+            .set_gateway_archived("gw-002", Some(DateTime::now()))
+            .await
+            .expect("archive gw-002");
+        let (_, default_body) = get_json(&app, "/api/v1/admin/agents").await;
+        assert_eq!(
+            default_body.as_array().expect("agents").len(),
+            1,
+            "{default_body}"
+        );
+        let (_, all_body) = get_json(&app, "/api/v1/admin/agents?include_archived=true").await;
+        assert_eq!(all_body.as_array().expect("agents").len(), 2, "{all_body}");
     }
 
     /// 中心读口把数据清单原样带出：页面靠这一份渲染「采集授权 / 调查数据」。
