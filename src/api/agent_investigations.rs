@@ -533,8 +533,6 @@ async fn resolve_light_probe(
     })
 }
 
-
-
 /// `GET /api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/investigations`
 ///
 /// 任务状态来自随 `AgentRuntimeStatus` 上来的 `investigations`（≤60s 新鲜度）；
@@ -1146,7 +1144,6 @@ mod tests {
             .await
             .expect("bind customer");
     }
-
 
     /// 调查把测试许可分别写入客户办公灯塔 + 共享互联网灯塔的队列，并把灯塔地址列表与取件号随命令下发。
     #[tokio::test]

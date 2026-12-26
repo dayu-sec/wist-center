@@ -5206,7 +5206,10 @@ mod tests {
             .into_iter()
             .map(|task| task.probe_id)
             .collect();
-        assert!(remaining.iter().any(|id| id == "prb_expired"), "{remaining:?}");
+        assert!(
+            remaining.iter().any(|id| id == "prb_expired"),
+            "{remaining:?}"
+        );
         assert!(
             !remaining.iter().any(|id| id == "prb_long_expired"),
             "{remaining:?}"

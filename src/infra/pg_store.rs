@@ -16,10 +16,9 @@ use super::{
     AllocateWpInsIdOutcome, BindGatewayCustomerError, CancelOutcome, EnrollmentTokenIssue,
     GatewayBindingAuditEvent, GatewayCustomerBindingRecord, GatewayStatusUpdate, JobProgress,
     JobRecord, LifecycleEvent, LighthouseKind, LighthouseNode, LighthouseTask,
-    LighthouseTaskFilter, ReleaseRecord,
-    ReleaseWpInsIdError, Store, StoredAgent, StoredEnrollmentToken, StoredGateway,
-    StoredGatewayCredentialStatus, UpgradePlanRecord, lighthouse_task_retention_cutoff,
-    normalize_upgrade_plan, sha256_hex,
+    LighthouseTaskFilter, ReleaseRecord, ReleaseWpInsIdError, Store, StoredAgent,
+    StoredEnrollmentToken, StoredGateway, StoredGatewayCredentialStatus, UpgradePlanRecord,
+    lighthouse_task_retention_cutoff, normalize_upgrade_plan, sha256_hex,
 };
 
 #[derive(Debug, Clone)]

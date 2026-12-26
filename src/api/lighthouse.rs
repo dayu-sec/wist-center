@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use wist_control::types::DateTime;
 
 use crate::infra::{
-    LighthouseKind, LighthouseNode, LighthouseTask, LighthouseTaskFilter,
-    VerifiedGatewayIdentity, default_lighthouse_id, default_vantage_id,
-    validate_lighthouse_endpoint, validate_lighthouse_identifier,
+    LighthouseKind, LighthouseNode, LighthouseTask, LighthouseTaskFilter, VerifiedGatewayIdentity,
+    default_lighthouse_id, default_vantage_id, validate_lighthouse_endpoint,
+    validate_lighthouse_identifier,
 };
 
 use super::{
@@ -1127,8 +1127,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["tasks"].as_array().expect("tasks").len(), 1);
         assert_eq!(body["tasks"][0]["probe_id"], "prb_expired");
-        let (status, body) =
-            send_admin(&state, "/api/v1/admin/lighthouse/tasks?limit=1").await;
+        let (status, body) = send_admin(&state, "/api/v1/admin/lighthouse/tasks?limit=1").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["tasks"].as_array().expect("tasks").len(), 1);
     }
