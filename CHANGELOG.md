@@ -5,6 +5,21 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.59.0-alpha] - 2026-12-27
+
+### 新增
+
+- 网关面新增 agent CA 中间证书签发：`POST /api/v1/gateway/agent-ca`（网关 mTLS 身份提交 CSR，
+  中心 CA 签发带 `CA:TRUE pathLen:0`、`keyCertSign/cRLSign` 与 `URI:wist://gateway/<gateway_id>`
+  的中间 CA 证书）与 `GET /api/v1/gateway/agent-ca/root`（返回中心网关客户端 CA 根证书），
+  供共享互联网灯塔以中心 CA 为唯一信任锚验证 agent 身份。
+- 灯塔探测许可新增 `gateway_id` 字段：签发时绑定网关身份，随 `/api/v1/gateway/lighthouse/tasks`
+  下发并在管理面任务列表返回；`lighthouse_tasks` 表新增 `gateway_id` 列（幂等迁移）。
+
+### 测试
+
+- 新增 agent CA 中间证书签发测试（CA 约束、URI SAN、保留 CSR DN）与灯塔任务携带 `gateway_id` 断言。
+
 ## [0.58.0-alpha] - 2026-12-26
 
 ### 新增
