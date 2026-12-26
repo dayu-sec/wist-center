@@ -9,6 +9,9 @@
 
 ### 新增
 
+- 弱口令字典下发计划：新增 rollout 动作 `push-weak-password-dictionary`（组件
+  `wist-weak-passwords`）：目标必须带 `target_version`，中心按已发布的 release 记录派生
+  `artifact_url` 与 `artifact_sha256` 随计划下发给 gwlinkd。
 - 暴露面外部可达性实测（灯塔探测授权）：`exposure` 调查向本客户办公灯塔与共享互联网灯塔
   签发短期探测许可（绑定 `tenant/env/agent/lighthouse/vantage/kind/mode/有效期/取件号/端口上限`），
   并把灯塔列表（`lighthouse_id` / `vantage_id` / `kind` / `endpoint` / `probe_id` / `ca_pem`）

@@ -4514,9 +4514,9 @@ dependencies = [
 
 [[package]]
 name = "wist-control"
-version = "0.28.0"
+version = "0.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e5fb6bbd674306f2319f926fa14e6dcd7f9cbbccf6b0d85155031b74cd087a"
+checksum = "447b664a325e4129772ca324f9830c1f9618de0c2efb2ef04316341b7de01249"
 dependencies = [
  "chrono",
  "jumo-derive",

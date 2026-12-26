@@ -98,6 +98,7 @@ strip = true
 
 
 
-# 本地联调：采集状态改多字段，control 还没发布 —— 先走 path。发布后删除本段。
-# [patch.crates-io]
+# 本地联调：弱口令字典下发动作（`ACTION_PUSH_WEAK_PASSWORD_DICTIONARY`）已在
+# wist-control **0.28.1** 发布，patch 保持注释。
+#[patch.crates-io]
 # wist-control = { path = "../wist-control" }
