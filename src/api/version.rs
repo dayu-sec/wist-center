@@ -95,6 +95,7 @@ mod tests {
         super::super::ApiState {
             config: CenterConfig {
                 evidence: None,
+                light: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
                 internal_addr: None,

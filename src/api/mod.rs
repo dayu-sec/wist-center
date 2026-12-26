@@ -37,6 +37,8 @@ mod gateway_ops;
 mod gateway_proxy_api;
 mod install;
 mod interface_specs;
+/// 灯塔节点注册与测试许可拉取（网关面）。
+mod lighthouse;
 /// 开放面探活 + OpenAPI 文档（管理面「接口可用性」页的数据源）。
 mod open_api_admin;
 /// 开放面鉴权：wist-cred Bearer token + `api` 角色 + 对象级授权。
@@ -588,6 +590,20 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/commands/{command_id}/result",
             post(report_command_result),
+        )
+        // 网关面：灯塔节点注册 + 测试许可拉取（mTLS；复用 gateway 节点身份）
+        .route(
+            "/api/v1/gateway/lighthouse/nodes",
+            post(lighthouse::register_lighthouse_node),
+        )
+        .route(
+            "/api/v1/gateway/lighthouse/tasks",
+            get(lighthouse::pull_lighthouse_tasks),
+        )
+        // 管理面：中心签发给客户的探测授权列表（只读，不返回取件号）
+        .route(
+            "/api/v1/admin/lighthouse/tasks",
+            get(lighthouse::admin_list_lighthouse_tasks),
         )
         // 网关面：控制台代理（gwlinkd 长轮询 + 结果回填，mTLS）
         .route(

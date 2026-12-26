@@ -210,6 +210,9 @@ pub struct CenterConfig {
     /// 证据库读口（`[evidence]`）：下发调查后中心按 `command_id` 去取报告元数据 / 正文。
     /// `None` = 未接入：页面只显示任务状态，并说清楚「证据服务未配置」。
     pub evidence: Option<EvidenceConfig>,
+    /// 暴露面实测灯塔（`[light]`）：`exposure` 调查时把测试许可写入各灯塔队列。
+    /// `None` = 未接入：`exposure` 调查仍是纯本机只读快照，不带外部可达性节。
+    pub light: Option<LightConfig>,
     /// `[log]` 段：本进程运行日志（级别 / 格式 / 落点 / 轮转）。
     pub log: wist_log::LogSection,
 }
@@ -239,6 +242,26 @@ impl std::fmt::Debug for EvidenceConfig {
             .field("ca_file", &self.ca_file)
             .finish()
     }
+}
+
+/// 暴露面实测灯塔（`[light]`）。
+///
+/// 简单模型：灯塔节点由各栈注册上报，出站从中心的任务队列拉取测试许可；
+/// 中心不再直接连灯塔。这里只放许可的公共参数。
+#[derive(Debug, Clone)]
+pub struct LightConfig {
+    /// 测试许可里的环境 id（与 agent 证书 URI SAN 的 env 段一致；缺省 `env-default`）。
+    pub environment_id: String,
+    /// 测试许可的默认 TTL（秒；默认 300，夹 1..=900）。
+    pub task_ttl_seconds: u64,
+    /// 单任务最多目标数（默认 16，夹 1..=64）。
+    pub max_targets: usize,
+    /// 允许注册共享互联网灯塔（`kind = internet`）并拉取全租户许可的 gateway 节点 id。
+    /// **空 = 禁止任何 gateway 注册互联网灯塔**（普通租户网关不能变成共享灯塔）。
+    pub internet_gateways: Vec<String>,
+    /// 开发开关：允许 lighthouse endpoint 使用明文 `http://`（默认 `false`，只收 `https://`）。
+    /// 取件号与发现端口会走这条连接，生产不得开启。
+    pub allow_insecure_http: bool,
 }
 
 /// `[credentials.trust_anchors]`：本服务向 cred 暴露的证书公钥文件（cred 主动拉取）。
@@ -548,6 +571,7 @@ struct RawCenterConfig {
     wparse_release: RawWparseReleaseConfig,
     credentials: RawCredentialsConfig,
     evidence: RawEvidenceConfig,
+    light: RawLightConfig,
     log: wist_log::LogSection,
 }
 
@@ -697,6 +721,20 @@ struct RawEvidenceConfig {
     timeout_seconds: Option<u64>,
     /// 自签站点的信任锚（相对路径按配置目录解析）。
     ca_file: Option<String>,
+}
+
+/// `[light]`：暴露面实测灯塔许可参数。
+#[derive(Debug, Default, Deserialize)]
+struct RawLightConfig {
+    /// `true` / 任一项有值即启用；`false` 显式关闭。
+    enabled: Option<bool>,
+    environment_id: Option<String>,
+    task_ttl_seconds: Option<u64>,
+    max_targets: Option<usize>,
+    /// 逗号分隔的 gateway 节点 id：允许其注册 / 拉取共享互联网灯塔。
+    internet_gateways: Option<String>,
+    /// 开发开关：允许明文 `http://` 灯塔 endpoint（默认关闭）。
+    allow_insecure_http: Option<bool>,
 }
 
 /// `[credentials] file = "…"` 指向的接入文件。
@@ -856,6 +894,7 @@ impl CenterConfig {
             }),
             _ => None,
         };
+        let light = normalize_light(raw.light)?;
         let admin_token = normalize_optional(serve.admin_token);
         // 对象存储：endpoint/bucket/凭据四项齐全才启用（否则用本地文件）。
         let object_storage = match (
@@ -958,6 +997,7 @@ impl CenterConfig {
             wparse_release,
             credentials,
             evidence,
+            light,
             log,
         })
     }
@@ -1051,6 +1091,9 @@ impl CenterConfig {
         )?;
         require_positive_seconds("security.link_ttl_seconds", self.link_ttl_seconds)?;
         self.credentials.validate()?;
+        if let Some(light) = self.light.as_ref() {
+            require_non_empty("light.environment_id", &light.environment_id)?;
+        }
         // 服务端 TLS：证书与私钥要么都配（起 HTTPS），要么都不配（明文 HTTP）；
         // 配了就要求文件可读（fail-fast，避免启到一半才握手失败）。
         match (&self.server_cert_path, &self.server_key_path) {
@@ -1125,6 +1168,49 @@ impl CredentialsConfig {
         }
         Ok(())
     }
+}
+
+/// `[light]` → 内部结构：`enabled = true` 或任一项有值时启用；`enabled = false` 显式关闭。
+fn normalize_light(raw: RawLightConfig) -> Result<Option<LightConfig>, ConfigError> {
+    let has_values = raw.enabled.is_some()
+        || raw.environment_id.is_some()
+        || raw.task_ttl_seconds.is_some()
+        || raw.max_targets.is_some()
+        || raw.internet_gateways.is_some()
+        || raw.allow_insecure_http.is_some();
+    if !has_values || raw.enabled == Some(false) {
+        return Ok(None);
+    }
+    let mut internet_gateways: Vec<String> = Vec::new();
+    for item in raw
+        .internet_gateways
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+    {
+        let item = item.trim();
+        if item.is_empty() || internet_gateways.iter().any(|known| known == item) {
+            continue;
+        }
+        if item.len() > 128
+            || !item
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
+        {
+            return Err(config_validation(format!(
+                "light.internet_gateways contains an invalid gateway id: {item:?}"
+            )));
+        }
+        internet_gateways.push(item.to_string());
+    }
+    Ok(Some(LightConfig {
+        environment_id: normalize_optional(raw.environment_id)
+            .unwrap_or_else(|| "env-default".to_string()),
+        task_ttl_seconds: raw.task_ttl_seconds.unwrap_or(300).clamp(1, 900),
+        max_targets: raw.max_targets.unwrap_or(16).clamp(1, 64),
+        internet_gateways,
+        allow_insecure_http: raw.allow_insecure_http.unwrap_or(false),
+    }))
 }
 
 /// `[credentials]` → 内部结构。路径按配置目录解析；未配置的项回落默认值。
@@ -1314,6 +1400,7 @@ fn expand_raw_env(raw: &mut RawCenterConfig, env: &EnvDict) -> Result<(), Config
         &mut raw.evidence.endpoint,
         &mut raw.evidence.read_token,
         &mut raw.evidence.ca_file,
+        &mut raw.light.environment_id,
     ] {
         if let Some(text) = value.as_ref() {
             *value = Some(expand(env, text)?);
@@ -2558,6 +2645,50 @@ known_roles = ["api"]
             format!("{err}").contains("server.internal_addr must differ from server.open_addr"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn light_section_defaults_and_clamps_and_can_be_disabled() {
+        let raw: RawCenterConfig = toml::from_str(
+            r#"
+[light]
+enabled = true
+task_ttl_seconds = 9999
+max_targets = 999
+internet_gateways = "gw-b, gw-a,gw-b,, "
+"#,
+        )
+        .expect("raw");
+        let config = CenterConfig::from_raw(raw, Path::new("/tmp/wic-light")).expect("config");
+        let light = config.light.expect("light configured");
+        assert_eq!(light.environment_id, "env-default");
+        assert_eq!(light.task_ttl_seconds, 900);
+        assert_eq!(light.max_targets, 64);
+        assert_eq!(light.internet_gateways, vec!["gw-b", "gw-a"]);
+        assert!(!light.allow_insecure_http);
+
+        let insecure: RawCenterConfig =
+            toml::from_str("[light]\nenabled = true\nallow_insecure_http = true\n").expect("raw");
+        let config =
+            CenterConfig::from_raw(insecure, Path::new("/tmp/wic-light-insecure")).expect("config");
+        assert!(config.light.expect("light").allow_insecure_http);
+
+        let bad_gateway: RawCenterConfig =
+            toml::from_str("[light]\nenabled = true\ninternet_gateways = \"gw-a, bad id\"\n")
+                .expect("raw");
+        assert!(CenterConfig::from_raw(bad_gateway, Path::new("/tmp")).is_err());
+
+        let explicit_off: RawCenterConfig =
+            toml::from_str("[light]\nenabled = false\n").expect("raw");
+        let config = CenterConfig::from_raw(explicit_off, Path::new("/tmp")).expect("config");
+        assert!(
+            config.light.is_none(),
+            "enabled = false disables the section"
+        );
+
+        let absent: RawCenterConfig = toml::from_str("[server]\n").expect("raw");
+        let config = CenterConfig::from_raw(absent, Path::new("/tmp")).expect("config");
+        assert!(config.light.is_none(), "absent [light] stays disabled");
     }
 
     #[test]

@@ -186,11 +186,167 @@ fn wire_for_detail(kind: &str, payload: &Value) -> Result<(&'static str, Option<
 ///
 /// `command_id` 不在这里注入 —— 幂等重放的 payload 比较不能受它影响，dispatch 阶段再加。
 fn investigation_wire_for(payload: &Value) -> Result<(&'static str, Option<String>), String> {
-    let body = wist_contracts::investigation::normalize_center_investigation_payload(payload)?;
+    // 暴露面灯塔通道字段（`probe_token` / `lighthouses[]`；旧单灯塔 `probe_id` 兼容）
+    // 不是题面参数：contracts 的题面校验不认识它们，这里先摘出来、校验后再放回规范化结果里。
+    let probe = extract_probe_channel_fields(payload)?;
+    let mut sanitized = payload.clone();
+    if probe.is_some()
+        && let Some(object) = sanitized.as_object_mut()
+    {
+        object.remove("probe_id");
+        object.remove("probe_token");
+        object.remove("lighthouses");
+    }
+    let mut body =
+        wist_contracts::investigation::normalize_center_investigation_payload(&sanitized)?;
+    if let Some(probe) = probe
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("probe_token".to_string(), Value::String(probe.probe_token));
+        if let Some(probe_id) = probe.probe_id {
+            object.insert("probe_id".to_string(), Value::String(probe_id));
+        }
+        if let Some(lighthouses) = probe.lighthouses {
+            object.insert("lighthouses".to_string(), Value::Array(lighthouses));
+        }
+    }
     Ok((
         crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
         Some(body.to_string()),
     ))
+}
+
+struct ProbeChannelFields {
+    probe_token: String,
+    probe_id: Option<String>,
+    lighthouses: Option<Vec<Value>>,
+}
+
+/// 摘出并校验灯塔通道字段：仅 `exposure` 题面；`probe_token` 必填且长度受限；
+/// `lighthouses[]` 逐项规范化（只保留契约内字段）或旧单灯塔 `probe_id`；二者至少有一个。
+fn extract_probe_channel_fields(payload: &Value) -> Result<Option<ProbeChannelFields>, String> {
+    let Some(object) = payload.as_object() else {
+        return Ok(None);
+    };
+    let has_probe_fields = object.contains_key("probe_id")
+        || object.contains_key("probe_token")
+        || object.contains_key("lighthouses");
+    if !has_probe_fields {
+        return Ok(None);
+    }
+    let topic = object
+        .get("topic")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if topic != "exposure" {
+        return Err(
+            "probe_id/probe_token/lighthouses are only valid for topic `exposure`".to_string(),
+        );
+    }
+    let probe_token = bounded_probe_string(object.get("probe_token"), "probe_token", 512, true)?;
+    let probe_id = match object.get("probe_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(bounded_probe_string(Some(value), "probe_id", 512, true)?),
+    };
+    let lighthouses = match object.get("lighthouses") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err("lighthouses must not be empty".to_string());
+            }
+            let mut normalized = Vec::with_capacity(items.len());
+            for item in items {
+                normalized.push(normalize_lighthouse_entry(item)?);
+            }
+            Some(normalized)
+        }
+        Some(_) => return Err("lighthouses must be an array".to_string()),
+    };
+    if probe_id.is_none() && lighthouses.is_none() {
+        return Err("probe_id or lighthouses must be provided with probe_token".to_string());
+    }
+    Ok(Some(ProbeChannelFields {
+        probe_token,
+        probe_id,
+        lighthouses,
+    }))
+}
+
+fn bounded_probe_string(
+    value: Option<&Value>,
+    label: &str,
+    max_len: usize,
+    required: bool,
+) -> Result<String, String> {
+    match value {
+        None | Some(Value::Null) if !required => Ok(String::new()),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "{label} must be a non-empty string (<= {max_len} bytes)"
+                ));
+            }
+            if trimmed.len() > max_len {
+                return Err(format!(
+                    "{label} must be a non-empty string (<= {max_len} bytes)"
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
+        _ => Err(format!(
+            "{label} must be a non-empty string (<= {max_len} bytes)"
+        )),
+    }
+}
+
+fn normalize_lighthouse_entry(value: &Value) -> Result<Value, String> {
+    let Some(object) = value.as_object() else {
+        return Err("lighthouses[] must be an object".to_string());
+    };
+    let lighthouse_id = bounded_probe_string(
+        object.get("lighthouse_id"),
+        "lighthouses[].lighthouse_id",
+        128,
+        true,
+    )?;
+    let vantage_id = bounded_probe_string(
+        object.get("vantage_id"),
+        "lighthouses[].vantage_id",
+        128,
+        true,
+    )?;
+    let probe_id =
+        bounded_probe_string(object.get("probe_id"), "lighthouses[].probe_id", 512, true)?;
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if kind != "internet" && kind != "internal" {
+        return Err("lighthouses[].kind must be `internet` or `internal`".to_string());
+    }
+    let endpoint =
+        bounded_probe_string(object.get("endpoint"), "lighthouses[].endpoint", 512, true)?;
+    let mut normalized = json!({
+        "lighthouse_id": lighthouse_id,
+        "vantage_id": vantage_id,
+        "kind": kind,
+        "endpoint": endpoint,
+        "probe_id": probe_id,
+    });
+    match object.get("ca_pem") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(ca_pem)) => {
+            if ca_pem.len() > 32 * 1024 {
+                return Err("lighthouses[].ca_pem is too long".to_string());
+            }
+            normalized["ca_pem"] = Value::String(ca_pem.clone());
+        }
+        Some(_) => return Err("lighthouses[].ca_pem must be a string".to_string()),
+    }
+    Ok(normalized)
 }
 
 /// 旧兼容入口：返回 `None` 表示 payload 不合法（供现有调用点/测试使用）。
@@ -1474,6 +1630,7 @@ mod api_tests {
         ApiState {
             config: CenterConfig {
                 evidence: None,
+                light: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
                 internal_addr: None,
@@ -2043,6 +2200,83 @@ mod investigate_tests {
         assert_eq!(body["limit"], 20);
         assert_eq!(body["source"], "10.0.0.0/24");
         assert_eq!(body["on_busy"], "queue");
+    }
+
+    /// 灯塔通道字段：`probe_token` + `lighthouses[]` 规范化透传（只保留契约内字段）。
+    #[test]
+    fn investigate_wire_forwards_lighthouse_channel_fields() {
+        let payload = json!({
+            "agent_id": "agent-1",
+            "topic": "exposure",
+            "probe_token": " plt_shared ",
+            "lighthouses": [{
+                "lighthouse_id": "internal-gw-001",
+                "vantage_id": "internal-gw-001",
+                "kind": "internal",
+                "endpoint": "https://internal.example",
+                "probe_id": "prb_1",
+                "ca_pem": "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n",
+                "extra": "drop-me"
+            }],
+        });
+        let (wire_kind, body) = wire_for("gateway.agent-investigate", &payload).expect("wire");
+        assert_eq!(wire_kind, crate::wparse_proxy::KIND_INVESTIGATE_AGENT);
+        let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["topic"], "exposure");
+        assert_eq!(body["probe_token"], "plt_shared");
+        assert!(body.get("probe_id").is_none());
+        let lighthouses = body["lighthouses"].as_array().expect("lighthouses");
+        assert_eq!(lighthouses.len(), 1);
+        assert_eq!(lighthouses[0]["probe_id"], "prb_1");
+        assert_eq!(lighthouses[0]["endpoint"], "https://internal.example");
+        assert!(lighthouses[0].get("extra").is_none(), "不能夹带契约外字段");
+    }
+
+    #[test]
+    fn investigate_wire_rejects_bad_lighthouse_channel_fields() {
+        for payload in [
+            // 非 exposure 题面
+            json!({"agent_id": "a", "topic": "disk", "probe_token": "t", "probe_id": "p"}),
+            // 缺 probe_token
+            json!({"agent_id": "a", "topic": "exposure", "probe_id": "p"}),
+            // token 存在，但既无 lighthouses 也无 probe_id
+            json!({"agent_id": "a", "topic": "exposure", "probe_token": "t"}),
+            // 条目缺 probe_id
+            json!({
+                "agent_id": "a",
+                "topic": "exposure",
+                "probe_token": "t",
+                "lighthouses": [{
+                    "lighthouse_id": "x", "vantage_id": "x", "kind": "internet",
+                    "endpoint": "https://x"
+                }]
+            }),
+            // kind 词表外
+            json!({
+                "agent_id": "a",
+                "topic": "exposure",
+                "probe_token": "t",
+                "lighthouses": [{
+                    "lighthouse_id": "x", "vantage_id": "x", "kind": "weird",
+                    "endpoint": "https://x", "probe_id": "p"
+                }]
+            }),
+            // lighthouses 空数组
+            json!({"agent_id": "a", "topic": "exposure", "probe_token": "t", "lighthouses": []}),
+        ] {
+            assert!(
+                wire_for("gateway.agent-investigate", &payload).is_none(),
+                "必须拒绝：{payload}"
+            );
+        }
+        // 旧单灯塔字段仍兼容。
+        assert!(
+            wire_for(
+                "gateway.agent-investigate",
+                &json!({"agent_id": "a", "topic": "exposure", "probe_token": "t", "probe_id": "p"})
+            )
+            .is_some()
+        );
     }
 
     /// 调查词表只包含 7 个 `EvidenceTable` 题面（`wist-contracts` 注册表）：

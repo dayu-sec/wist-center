@@ -21,6 +21,9 @@ use wist_control::types::DateTime;
 
 use super::commands::{CommandRecord, TargetCommandRecord};
 use super::jobs::{CancelOutcome, JobProgress, JobRecord};
+use super::lighthouse::{
+    LighthouseNode, LighthouseTask, LighthouseTaskFilter, lighthouse_task_retention_cutoff,
+};
 use super::{ReleaseArtifact, ReleasePackage, sha256_hex};
 use crate::config::GatewayCredentialSeed;
 use crate::gateway_proxy::{PENDING_TTL_SECONDS, ProxyLimits, ProxyRequest, ProxyResponse};
@@ -66,6 +69,12 @@ pub struct CenterStoreSnapshot {
     /// 网关代理队列（管理面 → gwlinkd 长轮询；跨实例共享）。
     #[serde(default)]
     pub proxy_requests: Vec<StoredProxyRequest>,
+    /// 灯塔节点（key = lighthouse_id）。
+    #[serde(default)]
+    pub lighthouse_nodes: HashMap<String, LighthouseNode>,
+    /// 灯塔测试许可队列（按 created_at 追加）。
+    #[serde(default)]
+    pub lighthouse_tasks: Vec<LighthouseTask>,
 }
 
 /// 一条排队中的网关代理请求（映射模型无对应物：纯传输态，TTL 后清理）。
@@ -1130,6 +1139,34 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     ) -> Result<bool, StoreError>;
     /// 删除一条请求（调用方超时 / 断连时清理）。
     async fn cancel_proxy_request(&self, request_id: &str) -> Result<(), StoreError>;
+
+    // ── 灯塔节点与测试许可队列 ─────────────────────────────────────────
+
+    /// 注册 / 更新一个灯塔节点（按 lighthouse_id 整除）。返回落库后的节点。
+    async fn upsert_lighthouse_node(
+        &self,
+        node: &LighthouseNode,
+    ) -> Result<LighthouseNode, StoreError>;
+    /// 取一个灯塔节点；无则 `None`。
+    async fn get_lighthouse_node(
+        &self,
+        lighthouse_id: &str,
+    ) -> Result<Option<LighthouseNode>, StoreError>;
+    /// 列出全部灯塔节点（按 lighthouse_id 排序）。
+    async fn list_lighthouse_nodes(&self) -> Result<Vec<LighthouseNode>, StoreError>;
+    /// 入队灯塔测试许可（按 probe_id 幂等；已存在不覆盖）。
+    async fn enqueue_lighthouse_tasks(&self, tasks: &[LighthouseTask]) -> Result<(), StoreError>;
+    /// 灯塔拉取发给自己的、未过期的许可（标记 pulled_at）。
+    async fn pull_lighthouse_tasks(
+        &self,
+        lighthouse_id: &str,
+        now: DateTime,
+    ) -> Result<Vec<LighthouseTask>, StoreError>;
+    /// 列出留存的灯塔许可（新→旧；含已过期，供管理面查看签发给客户的授权历史）。
+    async fn list_lighthouse_tasks(
+        &self,
+        filter: &LighthouseTaskFilter,
+    ) -> Result<Vec<LighthouseTask>, StoreError>;
 }
 
 impl FileStore {
@@ -3139,6 +3176,110 @@ impl Store for FileStore {
     async fn cancel_proxy_request(&self, request_id: &str) -> Result<(), StoreError> {
         FileStore::cancel_proxy_request(self, request_id)
     }
+
+    async fn upsert_lighthouse_node(
+        &self,
+        node: &LighthouseNode,
+    ) -> Result<LighthouseNode, StoreError> {
+        self.update(|snapshot| {
+            let mut stored = node.clone();
+            if let Some(existing) = snapshot.lighthouse_nodes.get(&node.lighthouse_id) {
+                stored.registered_at = existing.registered_at.clone();
+            }
+            snapshot
+                .lighthouse_nodes
+                .insert(node.lighthouse_id.clone(), stored.clone());
+            stored
+        })
+    }
+
+    async fn get_lighthouse_node(
+        &self,
+        lighthouse_id: &str,
+    ) -> Result<Option<LighthouseNode>, StoreError> {
+        let snapshot = self.load()?;
+        Ok(snapshot.lighthouse_nodes.get(lighthouse_id).cloned())
+    }
+
+    async fn list_lighthouse_nodes(&self) -> Result<Vec<LighthouseNode>, StoreError> {
+        let snapshot = self.load()?;
+        let mut nodes: Vec<LighthouseNode> = snapshot.lighthouse_nodes.into_values().collect();
+        nodes.sort_by(|left, right| left.lighthouse_id.cmp(&right.lighthouse_id));
+        Ok(nodes)
+    }
+
+    async fn enqueue_lighthouse_tasks(&self, tasks: &[LighthouseTask]) -> Result<(), StoreError> {
+        self.update(|snapshot| {
+            for task in tasks {
+                if !snapshot
+                    .lighthouse_tasks
+                    .iter()
+                    .any(|existing| existing.probe_id == task.probe_id)
+                {
+                    snapshot.lighthouse_tasks.push(task.clone());
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    async fn pull_lighthouse_tasks(
+        &self,
+        lighthouse_id: &str,
+        now: DateTime,
+    ) -> Result<Vec<LighthouseTask>, StoreError> {
+        let now_chrono = now.to_chrono();
+        let cutoff = lighthouse_task_retention_cutoff(&now);
+        let cutoff_chrono = cutoff.to_chrono();
+        self.update(|snapshot| {
+            // 过期许可保留一段时间（管理面要能回看授权历史），只清理过了保留期的。
+            snapshot
+                .lighthouse_tasks
+                .retain(|task| task.expires_at.to_chrono() > cutoff_chrono);
+            let mut tasks: Vec<LighthouseTask> = Vec::new();
+            for task in snapshot.lighthouse_tasks.iter_mut() {
+                if task.lighthouse_id != lighthouse_id {
+                    continue;
+                }
+                if task.expires_at.to_chrono() <= now_chrono {
+                    continue;
+                }
+                if task.pulled_at.is_none() {
+                    task.pulled_at = Some(now.clone());
+                }
+                tasks.push(task.clone());
+            }
+            tasks.sort_by(|left, right| {
+                left.created_at
+                    .to_chrono()
+                    .cmp(&right.created_at.to_chrono())
+            });
+            tasks
+        })
+    }
+
+    async fn list_lighthouse_tasks(
+        &self,
+        filter: &LighthouseTaskFilter,
+    ) -> Result<Vec<LighthouseTask>, StoreError> {
+        let snapshot = self.load()?;
+        let mut tasks: Vec<LighthouseTask> = snapshot
+            .lighthouse_tasks
+            .into_iter()
+            .filter(|task| filter.matches(task))
+            .collect();
+        tasks.sort_by(|left, right| {
+            right
+                .created_at
+                .to_chrono()
+                .cmp(&left.created_at.to_chrono())
+                .then_with(|| right.probe_id.cmp(&left.probe_id))
+        });
+        if filter.limit > 0 {
+            tasks.truncate(filter.limit);
+        }
+        Ok(tasks)
+    }
 }
 
 struct StoreLockGuard<'a> {
@@ -4950,5 +5091,151 @@ mod tests {
             agents[0].data_manifest.is_some(),
             "旧报文不能把上一次可信的清单擦成 NULL"
         );
+    }
+
+    #[tokio::test]
+    async fn lighthouse_nodes_upsert_and_preserve_registered_at() {
+        let path = test_store_path();
+        let store = FileStore::new(&path);
+        let now = DateTime::now();
+        let first = LighthouseNode {
+            lighthouse_id: "internal-gw-1".to_string(),
+            node_gateway_id: "gw-1".to_string(),
+            kind: crate::infra::LighthouseKind::Internal,
+            vantage_id: "internal-gw-1".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            endpoint: "https://light.example:19500".to_string(),
+            ca_pem: None,
+            registered_at: now.clone(),
+            updated_at: now,
+        };
+        let stored = store
+            .upsert_lighthouse_node(&first)
+            .await
+            .expect("upsert node");
+        assert_eq!(stored.endpoint, "https://light.example:19500");
+        let registered_at = stored.registered_at.clone();
+
+        let mut second = first;
+        second.endpoint = "https://new.example:19500".to_string();
+        second.updated_at = DateTime::now();
+        let stored = store
+            .upsert_lighthouse_node(&second)
+            .await
+            .expect("update node");
+        assert_eq!(stored.endpoint, "https://new.example:19500");
+        assert_eq!(stored.registered_at, registered_at, "注册时间不被更新覆盖");
+
+        let nodes = store.list_lighthouse_nodes().await.expect("list nodes");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            store
+                .get_lighthouse_node("internal-gw-1")
+                .await
+                .expect("get node")
+                .expect("exists")
+                .vantage_id,
+            "internal-gw-1"
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn lighthouse_tasks_are_scoped_idempotent_and_expire() {
+        let path = test_store_path();
+        let store = FileStore::new(&path);
+        let now = DateTime::now();
+        let expires_at = crate::infra::date_time_after_seconds(60);
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let expired = DateTime::from_rfc3339(&past.to_rfc3339()).expect("past");
+        let long_past = chrono::Utc::now() - chrono::Duration::days(30);
+        let long_expired = DateTime::from_rfc3339(&long_past.to_rfc3339()).expect("long past");
+        let task = |probe_id: &str, lighthouse_id: &str, expires_at: DateTime| LighthouseTask {
+            probe_id: probe_id.to_string(),
+            lighthouse_id: lighthouse_id.to_string(),
+            vantage_id: lighthouse_id.to_string(),
+            kind: if lighthouse_id == "internet" {
+                crate::infra::LighthouseKind::Internet
+            } else {
+                crate::infra::LighthouseKind::Internal
+            },
+            tenant_id: "tenant-a".to_string(),
+            env_id: "env-default".to_string(),
+            agent_id: "agent-1".to_string(),
+            mode: "existing_listener".to_string(),
+            ports: vec![443],
+            probe_token: "plt_shared".to_string(),
+            created_at: now.clone(),
+            expires_at,
+            pulled_at: None,
+        };
+        store
+            .enqueue_lighthouse_tasks(&[
+                task("prb_a", "internet", expires_at.clone()),
+                task("prb_expired", "internet", expired),
+                task("prb_long_expired", "internet", long_expired),
+                task("prb_other", "internal-g1", expires_at.clone()),
+            ])
+            .await
+            .expect("enqueue");
+        // 重复入队幂等（同一 probe_id 不覆盖 / 不重复）。
+        store
+            .enqueue_lighthouse_tasks(&[task("prb_a", "internet", expires_at)])
+            .await
+            .expect("enqueue duplicate");
+
+        let tasks = store
+            .pull_lighthouse_tasks("internet", now.clone())
+            .await
+            .expect("pull internet");
+        assert_eq!(tasks.len(), 1, "只返回当前灯塔、未过期的许可：{tasks:?}");
+        assert_eq!(tasks[0].probe_id, "prb_a");
+        assert!(tasks[0].pulled_at.is_some());
+
+        let internal = store
+            .pull_lighthouse_tasks("internal-g1", now)
+            .await
+            .expect("pull internal");
+        assert_eq!(internal.len(), 1);
+        assert_eq!(internal[0].probe_id, "prb_other");
+        // 过期许可保留一段时间供管理面回看授权历史；过了保留期的才被顺手清掉。
+        let remaining: Vec<String> = store
+            .load()
+            .expect("load")
+            .lighthouse_tasks
+            .into_iter()
+            .map(|task| task.probe_id)
+            .collect();
+        assert!(remaining.iter().any(|id| id == "prb_expired"), "{remaining:?}");
+        assert!(
+            !remaining.iter().any(|id| id == "prb_long_expired"),
+            "{remaining:?}"
+        );
+
+        // 管理面列表：按 tenant / lighthouse / agent 过滤，新→旧。
+        let listed = store
+            .list_lighthouse_tasks(&LighthouseTaskFilter::default())
+            .await
+            .expect("list all");
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        let by_tenant = store
+            .list_lighthouse_tasks(&LighthouseTaskFilter {
+                tenant_id: Some("tenant-a".to_string()),
+                lighthouse_id: Some("internal-g1".to_string()),
+                ..LighthouseTaskFilter::default()
+            })
+            .await
+            .expect("list filtered");
+        assert_eq!(by_tenant.len(), 1);
+        assert_eq!(by_tenant[0].probe_id, "prb_other");
+        let limited = store
+            .list_lighthouse_tasks(&LighthouseTaskFilter {
+                limit: 1,
+                ..LighthouseTaskFilter::default()
+            })
+            .await
+            .expect("list limited");
+        assert_eq!(limited.len(), 1);
+        let _ = fs::remove_file(path);
     }
 }

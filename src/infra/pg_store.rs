@@ -15,8 +15,10 @@ use super::commands::{CommandRecord, TargetCommandRecord};
 use super::{
     AllocateWpInsIdOutcome, BindGatewayCustomerError, CancelOutcome, EnrollmentTokenIssue,
     GatewayBindingAuditEvent, GatewayCustomerBindingRecord, GatewayStatusUpdate, JobProgress,
-    JobRecord, LifecycleEvent, ReleaseRecord, ReleaseWpInsIdError, Store, StoredAgent,
-    StoredEnrollmentToken, StoredGateway, StoredGatewayCredentialStatus, UpgradePlanRecord,
+    JobRecord, LifecycleEvent, LighthouseKind, LighthouseNode, LighthouseTask,
+    LighthouseTaskFilter, ReleaseRecord,
+    ReleaseWpInsIdError, Store, StoredAgent, StoredEnrollmentToken, StoredGateway,
+    StoredGatewayCredentialStatus, UpgradePlanRecord, lighthouse_task_retention_cutoff,
     normalize_upgrade_plan, sha256_hex,
 };
 
@@ -2187,6 +2189,218 @@ impl Store for PgStore {
             .source_raw_err(StoreReason::Sql, "cancel proxy request")?;
         Ok(())
     }
+
+    async fn upsert_lighthouse_node(
+        &self,
+        node: &LighthouseNode,
+    ) -> Result<LighthouseNode, StoreError> {
+        sqlx::query(
+            "INSERT INTO lighthouse_nodes \
+                (lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, registered_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (lighthouse_id) DO UPDATE SET \
+                node_gateway_id = EXCLUDED.node_gateway_id, \
+                kind = EXCLUDED.kind, \
+                vantage_id = EXCLUDED.vantage_id, \
+                tenant_id = EXCLUDED.tenant_id, \
+                endpoint = EXCLUDED.endpoint, \
+                ca_pem = EXCLUDED.ca_pem, \
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&node.lighthouse_id)
+        .bind(&node.node_gateway_id)
+        .bind(node.kind.as_str())
+        .bind(&node.vantage_id)
+        .bind(node.tenant_id.as_deref())
+        .bind(&node.endpoint)
+        .bind(node.ca_pem.as_deref())
+        .bind(node.registered_at.to_chrono())
+        .bind(node.updated_at.to_chrono())
+        .execute(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "upsert lighthouse node")?;
+        self.get_lighthouse_node(&node.lighthouse_id)
+            .await?
+            .ok_or_else(|| {
+                StoreReason::Sql.to_err().with_detail(format!(
+                    "lighthouse node {} missing after upsert",
+                    node.lighthouse_id
+                ))
+            })
+    }
+
+    async fn get_lighthouse_node(
+        &self,
+        lighthouse_id: &str,
+    ) -> Result<Option<LighthouseNode>, StoreError> {
+        let row = sqlx::query(
+            "SELECT lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, \
+                    registered_at, updated_at \
+             FROM lighthouse_nodes WHERE lighthouse_id = $1",
+        )
+        .bind(lighthouse_id)
+        .fetch_optional(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "load lighthouse node")?;
+        match row {
+            Some(row) => Ok(Some(lighthouse_node_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_lighthouse_nodes(&self) -> Result<Vec<LighthouseNode>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, \
+                    registered_at, updated_at \
+             FROM lighthouse_nodes ORDER BY lighthouse_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "list lighthouse nodes")?;
+        rows.iter().map(lighthouse_node_from_row).collect()
+    }
+
+    async fn enqueue_lighthouse_tasks(&self, tasks: &[LighthouseTask]) -> Result<(), StoreError> {
+        for task in tasks {
+            let ports = serde_json::to_value(&task.ports)
+                .source_err(StoreReason::Json, "serialize lighthouse task ports")?;
+            sqlx::query(
+                "INSERT INTO lighthouse_tasks \
+                    (probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, mode, ports, probe_token, created_at, expires_at, pulled_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+                 ON CONFLICT (probe_id) DO NOTHING",
+            )
+            .bind(&task.probe_id)
+            .bind(&task.lighthouse_id)
+            .bind(&task.vantage_id)
+            .bind(task.kind.as_str())
+            .bind(&task.tenant_id)
+            .bind(&task.env_id)
+            .bind(&task.agent_id)
+            .bind(&task.mode)
+            .bind(ports)
+            .bind(&task.probe_token)
+            .bind(task.created_at.to_chrono())
+            .bind(task.expires_at.to_chrono())
+            .bind(task.pulled_at.as_ref().map(|at| at.to_chrono()))
+            .execute(&self.pool)
+            .await
+            .source_raw_err(StoreReason::Sql, "enqueue lighthouse task")?;
+        }
+        Ok(())
+    }
+
+    async fn pull_lighthouse_tasks(
+        &self,
+        lighthouse_id: &str,
+        now: DateTime,
+    ) -> Result<Vec<LighthouseTask>, StoreError> {
+        let cutoff = lighthouse_task_retention_cutoff(&now).to_chrono();
+        let now = now.to_chrono();
+        // 过期许可保留一段时间（管理面要能回看授权历史），只清理过了保留期的。
+        sqlx::query("DELETE FROM lighthouse_tasks WHERE expires_at <= $1")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await
+            .source_raw_err(StoreReason::Sql, "purge expired lighthouse tasks")?;
+        sqlx::query(
+            "UPDATE lighthouse_tasks SET pulled_at = COALESCE(pulled_at, $2) \
+              WHERE lighthouse_id = $1 AND expires_at > $2",
+        )
+        .bind(lighthouse_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "mark lighthouse tasks pulled")?;
+        let rows = sqlx::query(
+            "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, mode, ports, \
+                    probe_token, created_at, expires_at, pulled_at \
+             FROM lighthouse_tasks \
+             WHERE lighthouse_id = $1 AND expires_at > $2 \
+             ORDER BY created_at, probe_id",
+        )
+        .bind(lighthouse_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "pull lighthouse tasks")?;
+        rows.iter().map(lighthouse_task_from_row).collect()
+    }
+
+    async fn list_lighthouse_tasks(
+        &self,
+        filter: &LighthouseTaskFilter,
+    ) -> Result<Vec<LighthouseTask>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, mode, ports, \
+                    probe_token, created_at, expires_at, pulled_at \
+             FROM lighthouse_tasks \
+             WHERE ($1::text IS NULL OR tenant_id = $1) \
+               AND ($2::text IS NULL OR lighthouse_id = $2) \
+               AND ($3::text IS NULL OR agent_id = $3) \
+             ORDER BY created_at DESC, probe_id DESC \
+             LIMIT NULLIF($4, 0)",
+        )
+        .bind(filter.tenant_id.as_deref())
+        .bind(filter.lighthouse_id.as_deref())
+        .bind(filter.agent_id.as_deref())
+        .bind(filter.limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "list lighthouse tasks")?;
+        rows.iter().map(lighthouse_task_from_row).collect()
+    }
+}
+
+fn decode_lighthouse_kind(raw: &str) -> Result<LighthouseKind, StoreError> {
+    LighthouseKind::parse(raw).ok_or_else(|| {
+        StoreReason::Json
+            .to_err()
+            .with_detail(format!("unknown lighthouse kind in store: {raw:?}"))
+    })
+}
+
+fn lighthouse_node_from_row(row: &sqlx::postgres::PgRow) -> Result<LighthouseNode, StoreError> {
+    let registered_at: chrono::DateTime<chrono::Utc> = row.get("registered_at");
+    let updated_at: chrono::DateTime<chrono::Utc> = row.get("updated_at");
+    let kind_raw: String = row.get("kind");
+    Ok(LighthouseNode {
+        lighthouse_id: row.get("lighthouse_id"),
+        node_gateway_id: row.get("node_gateway_id"),
+        kind: decode_lighthouse_kind(&kind_raw)?,
+        vantage_id: row.get("vantage_id"),
+        tenant_id: row.get("tenant_id"),
+        endpoint: row.get("endpoint"),
+        ca_pem: row.get("ca_pem"),
+        registered_at: DateTime::from_rfc3339(&registered_at.to_rfc3339())
+            .unwrap_or_else(DateTime::now),
+        updated_at: DateTime::from_rfc3339(&updated_at.to_rfc3339()).unwrap_or_else(DateTime::now),
+    })
+}
+
+fn lighthouse_task_from_row(row: &sqlx::postgres::PgRow) -> Result<LighthouseTask, StoreError> {
+    let kind_raw: String = row.get("kind");
+    let ports_value: serde_json::Value = row.get("ports");
+    let ports: Vec<u16> = serde_json::from_value(ports_value)
+        .source_err(StoreReason::Json, "decode lighthouse task ports")?;
+    let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+    let expires_at: chrono::DateTime<chrono::Utc> = row.get("expires_at");
+    let pulled_at: Option<chrono::DateTime<chrono::Utc>> = row.get("pulled_at");
+    Ok(LighthouseTask {
+        probe_id: row.get("probe_id"),
+        lighthouse_id: row.get("lighthouse_id"),
+        vantage_id: row.get("vantage_id"),
+        kind: decode_lighthouse_kind(&kind_raw)?,
+        tenant_id: row.get("tenant_id"),
+        env_id: row.get("env_id"),
+        agent_id: row.get("agent_id"),
+        mode: row.get("mode"),
+        ports,
+        probe_token: row.get("probe_token"),
+        created_at: DateTime::from_rfc3339(&created_at.to_rfc3339()).unwrap_or_else(DateTime::now),
+        expires_at: DateTime::from_rfc3339(&expires_at.to_rfc3339()).unwrap_or_else(DateTime::now),
+        pulled_at: pulled_at.and_then(|at| DateTime::from_rfc3339(&at.to_rfc3339())),
+    })
 }
 
 /// `gateway_customer_bindings` 行 → 记录（时间列直接读 chrono）。
@@ -2243,6 +2457,27 @@ impl ReleaseRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 灯塔表的静态形状（启动时幂等建表）+ 未知 kind 不得 fail-open 成 internet。
+    #[test]
+    fn schema_carries_lighthouse_tables_and_unknown_kind_is_rejected() {
+        let schema = include_str!("../../docker/initdb/01_schema.sql");
+        assert!(schema.contains("CREATE TABLE IF NOT EXISTS lighthouse_nodes"));
+        assert!(schema.contains("CREATE TABLE IF NOT EXISTS lighthouse_tasks"));
+        assert!(schema.contains("idx_lighthouse_tasks_pending"));
+        assert_eq!(
+            decode_lighthouse_kind("internal").expect("internal"),
+            LighthouseKind::Internal
+        );
+        assert_eq!(
+            decode_lighthouse_kind("internet").expect("internet"),
+            LighthouseKind::Internet
+        );
+        assert!(
+            decode_lighthouse_kind("weird").is_err(),
+            "未知 kind 不能静默当成 internet"
+        );
+    }
 
     /// 代理队列的表与索引必须随二进制编译进 schema（启动时由 `apply_schema` 幂等建表）。
     #[test]

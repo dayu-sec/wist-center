@@ -148,6 +148,23 @@ client_ca_path = ""
 require_signature = true
 issuer_public_key_path = ""
 
+# ── 可选：暴露面实测灯塔 `wist-light`（`exposure` 调查的外部可达性）────────────────
+#
+# 简单模型：灯塔节点由 `wist-light-stack` / `wist-gateway-stack` 注册上报，出站向中心
+# 拉取发给自己的测试许可；中心不直接连灯塔。
+# 开启后，`exposure` 调查会把测试许可写入各灯塔队列，并把灯塔地址列表 + 取件号
+# 随调查命令下发给目标 agent；不配置则 `exposure` 仍是纯本机只读快照。
+# 目标端口：由本次暴露面调查在 agent 本机发现（随灯塔认领提交）；中心不预置/挑选端口。
+# 允许注册/拉取共享互联网灯塔的 gateway 节点 id（逗号分隔；空 = 禁止）。
+# internet_gateways = ""
+# 开发开关：允许明文 http:// 灯塔 endpoint（默认 false，只收 https）。
+# allow_insecure_http = false
+# [light]
+# enabled = true
+# environment_id = "env-default"      # 与 agent 证书 URI SAN 的 env 段一致
+# task_ttl_seconds = 300
+# max_targets = 16
+#
 # ── 可选：本进程运行日志（缺省 info / text / stderr；`RUST_LOG` 环境变量优先）──
 # [log]
 # level  = "info"                       # 或 "wist_center=debug,sqlx=warn"

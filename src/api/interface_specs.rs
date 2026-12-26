@@ -275,6 +275,47 @@ pub(super) fn gateway_openapi_document(base_url: &str) -> Value {
                     }
                 }
             },
+            "/api/v1/gateway/lighthouse/nodes": {
+                "post": {
+                    "summary": "注册或更新灯塔节点",
+                    "description": "共享互联网灯塔（wist-light-stack）或 gateway-stack 办公灯塔在注册时上报自己的地址、vantage 与类型；复用 gateway 节点 mTLS 身份。",
+                    "tags": ["gateway"],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "type": "object" },
+                                "example": {
+                                    "kind": "internet",
+                                    "endpoint": "https://light.example.com"
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": object_response("灯塔节点"),
+                        "400": error_response("请求体不合法"),
+                        "401": error_response("缺少或无效的网关客户端证书"),
+                        "409": error_response("灯塔 id 已被另一节点占用"),
+                        "500": error_response("内部错误")
+                    }
+                }
+            },
+            "/api/v1/gateway/lighthouse/tasks": {
+                "get": {
+                    "summary": "拉取灯塔测试许可",
+                    "description": "灯塔节点出站拉取发给自己的、未过期的测试许可（含 agent、端口、取件号、有效期）。",
+                    "tags": ["gateway"],
+                    "parameters": [query_param("lighthouse_id", true, "灯塔 id（必须由当前节点注册）")],
+                    "responses": {
+                        "200": object_response("待执行的测试许可"),
+                        "400": error_response("参数不合法"),
+                        "401": error_response("缺少或无效的网关客户端证书"),
+                        "404": error_response("灯塔不存在或不属于当前节点"),
+                        "500": error_response("内部错误")
+                    }
+                }
+            },
             "/api/v1/gateway/proxy-requests": {
                 "get": {
                     "summary": "长轮询网关控制台代理请求",

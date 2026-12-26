@@ -328,3 +328,37 @@ CREATE INDEX IF NOT EXISTS idx_gateway_proxy_requests_pending
   WHERE leased_at IS NULL AND response IS NULL;
 CREATE INDEX IF NOT EXISTS idx_gateway_proxy_requests_created
   ON gateway_proxy_requests (created_at);
+
+-- 灯塔节点：由 wist-light-stack / wist-gateway-stack 注册上报（复用 gateway mTLS 身份）。
+CREATE TABLE IF NOT EXISTS lighthouse_nodes (
+  lighthouse_id TEXT PRIMARY KEY,
+  node_gateway_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  vantage_id TEXT NOT NULL,
+  tenant_id TEXT,
+  endpoint TEXT NOT NULL,
+  ca_pem TEXT,
+  registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_lighthouse_nodes_kind
+  ON lighthouse_nodes (kind, tenant_id);
+
+-- 灯塔测试许可队列：中心入队 → 灯塔出站拉取（只看发给自己的、未过期的）。
+CREATE TABLE IF NOT EXISTS lighthouse_tasks (
+  probe_id TEXT PRIMARY KEY,
+  lighthouse_id TEXT NOT NULL,
+  vantage_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  env_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  ports JSONB NOT NULL DEFAULT '[]'::jsonb,
+  probe_token TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  pulled_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_lighthouse_tasks_pending
+  ON lighthouse_tasks (lighthouse_id, expires_at);

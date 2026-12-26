@@ -5,6 +5,34 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [Unreleased]
+
+### 新增
+
+- 暴露面外部可达性实测（灯塔探测授权）：`exposure` 调查向本客户办公灯塔与共享互联网灯塔
+  签发短期探测许可（绑定 `tenant/env/agent/lighthouse/vantage/kind/mode/有效期/取件号/端口上限`），
+  并把灯塔列表（`lighthouse_id` / `vantage_id` / `kind` / `endpoint` / `probe_id` / `ca_pem`）
+  与共用取件号随调查命令下发给目标 agent；端口由本次暴露面调查在 agent 本机发现，中心不预置、
+  不挑选端口（请求体带 `probe` 字段按未知字段 422 拒绝）。
+- 网关面：`POST /api/v1/gateway/lighthouse/nodes`（注册/更新灯塔节点，复用 gateway 节点 mTLS
+  身份；互联网灯塔需 `[light].internet_gateways` allowlist；internal 节点绑定当前客户；
+  `kind` 不可变）、`GET /api/v1/gateway/lighthouse/tasks`（拉取发给自己的未过期许可；
+  internal 复核客户绑定并按租户过滤；响应带下发 `max_targets`）。
+- 管理面：`GET /api/v1/admin/lighthouse/tasks`（只读授权列表，支持 tenant/lighthouse/agent/limit
+  过滤；不返回 `probe_token`；保留过期历史）。
+- `[light]` 配置段：`environment_id` / `task_ttl_seconds`（夹 1..=900） / `max_targets`（夹 1..=64） /
+  `internet_gateways` / `allow_insecure_http`（开发开关，默认关闭：灯塔 endpoint 只收 `https://`）。
+
+### 修复
+
+- 调查下发命令的 `probe_token` / `lighthouses[]` 纳入契约校验（仅 `exposure`，字段长度与
+  `ca_pem` 上限受限，逐项规范化只保留契约内字段）；非 `exposure` 题面带灯塔字段直接拒绝。
+
+### 测试
+
+- 新增灯塔节点注册 / 拉取租户隔离与 allowlist / admin 列表不含取件号 / 许可入队与命令内嵌
+  lighthouse / `probe` 字段拒绝 / `[light]` 配置解析与 endpoint https-only 等测试。
+
 ## [0.57.0-alpha] - 2026-12-24
 
 ### 新增

@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use wist_control::types::DateTime;
 
-use crate::infra::{EvidenceClient, EvidenceReadError, StoredAgent};
+use crate::infra::{
+    EvidenceClient, EvidenceReadError, LighthouseKind, LighthouseNode, LighthouseTask, StoredAgent,
+    date_time_after_seconds, new_secret_token,
+};
 
 use super::{
     ApiState, PeerConnectInfo,
@@ -222,8 +225,8 @@ pub async fn admin_launch_agent_investigation(
         .into_response();
     }
     // 目标存在性：中心只知道上报过的 agent（没有 `agent_status` 行 = 没见过这台机器）。
-    match find_agent(&state, &gateway_id, &agent_id).await {
-        Ok(Some(_)) => {}
+    let agent = match find_agent(&state, &gateway_id, &agent_id).await {
+        Ok(Some(agent)) => agent,
         Ok(None) => {
             return ApiError::not_found(
                 codes::AGENT_NOT_FOUND,
@@ -232,7 +235,7 @@ pub async fn admin_launch_agent_investigation(
             .into_response();
         }
         Err(response) => return response,
-    }
+    };
     // 旧 gwlinkd 不认识 `investigate-agent`，会在执行时回 400：能提前判定就提前拒。
     if let Ok(Some(gateway)) = state.store.get_gateway(&gateway_id).await
         && gwlinkd_supports_investigate(gateway.gwlinkd_version.as_deref()) == Some(false)
@@ -263,8 +266,39 @@ pub async fn admin_launch_agent_investigation(
             }
         }
     }
+    // 暴露面外部可达性：先向灯塔登记授权，再把取件号随调查命令下发给目标 agent。
+    // 端口由本次暴露面调查发现（agentd 本地扫描后随灯塔认领提交），接口不接受固定端口参数。
+    let light_probe = match resolve_light_probe(&state, &gateway_id, &agent, topic).await {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
+
     // payload 只留「查什么」：`path` 不在词表里（见上方文档）。
-    let payload = launch_payload(&agent_id, topic, &request, on_busy.as_deref());
+    let mut payload = launch_payload(&agent_id, topic, &request, on_busy.as_deref());
+    if let Some(token) = light_probe.token.as_ref()
+        && !light_probe.permits.is_empty()
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("probe_token".to_string(), Value::String(token.clone()));
+        let lighthouses: Vec<Value> = light_probe
+            .permits
+            .iter()
+            .map(|permit| {
+                let mut item = json!({
+                    "lighthouse_id": permit.node.lighthouse_id,
+                    "vantage_id": permit.node.vantage_id,
+                    "kind": permit.node.kind.as_str(),
+                    "endpoint": permit.node.endpoint,
+                    "probe_id": permit.probe_id,
+                });
+                if let Some(ca_pem) = permit.node.ca_pem.as_ref() {
+                    item["ca_pem"] = Value::String(ca_pem.clone());
+                }
+                item
+            })
+            .collect();
+        object.insert("lighthouses".to_string(), Value::Array(lighthouses));
+    }
     match create_and_dispatch(
         &state,
         INVESTIGATE_KIND,
@@ -277,29 +311,229 @@ pub async fn admin_launch_agent_investigation(
     {
         Ok(command) => {
             log::info!(
-                "event=AgentInvestigateDispatched gateway_id={} agent_id={} command_id={} topic={}",
+                "event=AgentInvestigateDispatched gateway_id={} agent_id={} command_id={} topic={} light_permits={}",
                 gateway_id,
                 agent_id,
                 command.command_id,
-                topic
+                topic,
+                light_probe.permits.len()
             );
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "gateway_id": gateway_id,
-                    "agent_id": agent_id,
-                    "command_id": command.command_id,
-                    "topic": topic,
-                    "target": { "type": "gateway", "ids": [gateway_id] },
-                    "state": command.state,
-                    "last_error": command.last_error,
-                })),
-            )
-                .into_response()
+            let mut body = json!({
+                "gateway_id": gateway_id,
+                "agent_id": agent_id,
+                "command_id": command.command_id,
+                "topic": topic,
+                "target": { "type": "gateway", "ids": [gateway_id] },
+                "state": command.state,
+                "last_error": command.last_error,
+            });
+            if let Some(view) = light_probe.view {
+                body["light_probe"] = view;
+            }
+            (StatusCode::ACCEPTED, Json(body)).into_response()
         }
-        Err(response) => response,
+        Err(response) => {
+            // 下发失败时登记记录只能等短 TTL 自然过期；这里不做二次网络调用，
+            // 避免把失败路径再拖到另一个超时。
+            response
+        }
     }
 }
+
+/// 灯塔队列的结果：入队成功时带共用取件号与逐灯塔许可引用；跳过时只带可回显的原因。
+struct LightProbeOutcome {
+    token: Option<String>,
+    permits: Vec<LighthousePermitRef>,
+    view: Option<Value>,
+}
+
+struct LighthousePermitRef {
+    node: LighthouseNode,
+    probe_id: String,
+}
+
+/// 决定要不要往各灯塔的许可队列入队。
+///
+/// 简单模型：中心不直接连灯塔；
+/// - 只有 `exposure` 题面才可能入队；
+/// - 未配 `[light]` → 直接跳过（保持既有只读行为）；
+/// - 没有客户绑定 / 没有注册灯塔 → 跳过并记原因，不阻断本机调查；
+/// - 端口由本次暴露面调查发现（agentd 本地扫描后随灯塔认领提交），许可不预置端口。
+async fn resolve_light_probe(
+    state: &ApiState,
+    gateway_id: &str,
+    agent: &StoredAgent,
+    topic: &str,
+) -> Result<LightProbeOutcome, Response> {
+    let skipped = |reason: &str| LightProbeOutcome {
+        token: None,
+        permits: Vec::new(),
+        view: Some(json!({"queued": false, "reason": reason})),
+    };
+    if topic != "exposure" {
+        return Ok(LightProbeOutcome {
+            token: None,
+            permits: Vec::new(),
+            view: None,
+        });
+    }
+    let Some(light_config) = state.config.light.as_ref() else {
+        return Ok(LightProbeOutcome {
+            token: None,
+            permits: Vec::new(),
+            view: None,
+        });
+    };
+    let mode = crate::infra::light::MODE_EXISTING_LISTENER;
+    // 端口由本次暴露面调查发现：许可 `ports` 留空，由 agentd 把发现到的监听端口随灯塔认领提交；
+    // 中心不在签发前挑选 / 要求填写端口。
+    let ports: Vec<u16> = Vec::new();
+    // 许可要绑定到租户（被测试 agent 的 tenant）。租户权威值来自网关-客户绑定。
+    let binding = match state.store.get_customer_binding(gateway_id).await {
+        Ok(binding) => binding,
+        Err(err) => {
+            return Err(ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::LIGHT_REGISTER_FAILED,
+                "failed to load customer binding",
+                err.display_chain(),
+            )
+            .into_response());
+        }
+    };
+    let Some(binding) = binding else {
+        log::warn!(
+            "event=LightProbeSkipped gateway_id={} agent_id={} reason=\"no_customer_binding\"",
+            gateway_id,
+            agent.agent_id
+        );
+        return Ok(skipped("no_customer_binding"));
+    };
+    let tenant_id = binding.customer_id;
+    // 目标灯塔：本客户的办公灯塔 + 所有共享互联网灯塔。
+    let nodes = match state.store.list_lighthouse_nodes().await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            return Err(ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::LIGHT_REGISTER_FAILED,
+                "failed to load lighthouse nodes",
+                err.display_chain(),
+            )
+            .into_response());
+        }
+    };
+    let targets: Vec<LighthouseNode> = nodes
+        .into_iter()
+        .filter(|node| match node.kind {
+            // 互联网灯塔只选还在 allowlist 里的节点（allowlist 被改后不再入队）。
+            LighthouseKind::Internet => light_config
+                .internet_gateways
+                .iter()
+                .any(|id| id == &node.node_gateway_id),
+            LighthouseKind::Internal => node.tenant_id.as_deref() == Some(tenant_id.as_str()),
+        })
+        .collect();
+    if targets.is_empty() {
+        log::warn!(
+            "event=LightProbeSkipped gateway_id={} agent_id={} reason=\"no_lighthouse_registered\"",
+            gateway_id,
+            agent.agent_id
+        );
+        return Ok(skipped("no_lighthouse_registered"));
+    }
+    let env_id = light_config.environment_id.trim().to_string();
+    let token = match new_secret_token("plt") {
+        Ok(token) => token,
+        Err(error) => {
+            return Err(ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::LIGHT_REGISTER_FAILED,
+                "failed to generate probe token",
+                error,
+            )
+            .into_response());
+        }
+    };
+    let created_at = DateTime::now();
+    let expires_at = date_time_after_seconds(light_config.task_ttl_seconds);
+    let mut tasks: Vec<LighthouseTask> = Vec::new();
+    let mut permits: Vec<LighthousePermitRef> = Vec::new();
+    for node in targets {
+        let probe_id = match new_secret_token("prb") {
+            Ok(probe_id) => probe_id,
+            Err(error) => {
+                return Err(ApiError::internal_with(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    codes::LIGHT_REGISTER_FAILED,
+                    "failed to generate probe id",
+                    error,
+                )
+                .into_response());
+            }
+        };
+        tasks.push(LighthouseTask {
+            probe_id: probe_id.clone(),
+            lighthouse_id: node.lighthouse_id.clone(),
+            vantage_id: node.vantage_id.clone(),
+            kind: node.kind,
+            tenant_id: tenant_id.clone(),
+            env_id: env_id.clone(),
+            agent_id: agent.agent_id.clone(),
+            mode: mode.to_string(),
+            ports: ports.clone(),
+            probe_token: token.clone(),
+            created_at: created_at.clone(),
+            expires_at: expires_at.clone(),
+            pulled_at: None,
+        });
+        permits.push(LighthousePermitRef { node, probe_id });
+    }
+    if let Err(err) = state.store.enqueue_lighthouse_tasks(&tasks).await {
+        return Err(ApiError::internal_with(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::LIGHT_REGISTER_FAILED,
+            "failed to enqueue lighthouse permits",
+            err.display_chain(),
+        )
+        .into_response());
+    }
+    log::info!(
+        "event=LightPermitsQueued gateway_id={} agent_id={} lighthouses={} mode={} targets={}",
+        gateway_id,
+        agent.agent_id,
+        permits.len(),
+        mode,
+        ports.len()
+    );
+    let lighthouses_view: Vec<Value> = permits
+        .iter()
+        .map(|permit| {
+            json!({
+                "lighthouse_id": permit.node.lighthouse_id,
+                "vantage_id": permit.node.vantage_id,
+                "kind": permit.node.kind.as_str(),
+                "probe_id": permit.probe_id,
+                "endpoint": permit.node.endpoint,
+            })
+        })
+        .collect();
+    let view = json!({
+        "queued": true,
+        "mode": mode,
+        "ports_source": "discovered",
+        "targets": ports,
+        "lighthouses": lighthouses_view,
+        "expires_at": expires_at,
+    });
+    Ok(LightProbeOutcome {
+        token: Some(token),
+        permits,
+        view: Some(view),
+    })
+}
+
+
 
 /// `GET /api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/investigations`
 ///
@@ -719,19 +953,25 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::config::{CenterConfig, GatewayCredentialSeed, WparseProxyConfig};
-    use crate::infra::{FileStore, LocalArtifactStore, Store, StoredAgent, sha256_hex};
+    use crate::infra::{
+        FileStore, LighthouseKind, LighthouseNode, LocalArtifactStore, Store, StoredAgent,
+        sha256_hex,
+    };
     use wist_control::types::DateTime;
 
     use super::super::{ApiState, router_for};
     use super::INVESTIGATE_KIND;
 
     fn test_state() -> ApiState {
+        static NEXT_TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "wic-investigation-test-{}.json",
+            "wic-investigation-test-{}-{}.json",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("time")
-                .as_nanos()
+                .as_nanos(),
+            serial
         ));
         let store = FileStore::new(&path);
         store
@@ -750,6 +990,7 @@ mod tests {
         ApiState {
             config: CenterConfig {
                 evidence: None,
+                light: None,
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
                 internal_addr: None,
@@ -867,6 +1108,214 @@ mod tests {
     }
 
     const BASE: &str = "/api/v1/admin/gateways/gw-001/agents/agent-1/investigations";
+
+    fn light_config() -> crate::config::LightConfig {
+        crate::config::LightConfig {
+            environment_id: "env-default".to_string(),
+            task_ttl_seconds: 300,
+            max_targets: 16,
+            internet_gateways: vec!["gw-001".to_string()],
+            allow_insecure_http: false,
+        }
+    }
+
+    fn lighthouse_node(
+        lighthouse_id: &str,
+        kind: LighthouseKind,
+        vantage_id: &str,
+        tenant_id: Option<&str>,
+    ) -> LighthouseNode {
+        let now = DateTime::now();
+        LighthouseNode {
+            lighthouse_id: lighthouse_id.to_string(),
+            node_gateway_id: "gw-001".to_string(),
+            kind,
+            vantage_id: vantage_id.to_string(),
+            tenant_id: tenant_id.map(str::to_string),
+            endpoint: format!("https://{lighthouse_id}.example.test"),
+            ca_pem: None,
+            registered_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    async fn bind_customer(state: &ApiState) {
+        state
+            .store
+            .bind_gateway_customer("gw-001", "tenant-dev", 100, "test")
+            .await
+            .expect("bind customer");
+    }
+
+
+    /// 调查把测试许可分别写入客户办公灯塔 + 共享互联网灯塔的队列，并把灯塔地址列表与取件号随命令下发。
+    #[tokio::test]
+    async fn launch_exposure_queues_per_lighthouse_permits_and_embeds_lighthouses_in_command() {
+        let mut state = test_state();
+        state.config.light = Some(light_config());
+        seed_agent(&state).await;
+        bind_customer(&state).await;
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internet",
+                LighthouseKind::Internet,
+                "internet",
+                None,
+            ))
+            .await
+            .expect("internet node");
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internal-gw-001",
+                LighthouseKind::Internal,
+                "internal-gw-001",
+                Some("tenant-dev"),
+            ))
+            .await
+            .expect("internal node");
+        // 另一个客户的办公灯塔不应拿到本次许可。
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internal-gw-999",
+                LighthouseKind::Internal,
+                "internal-gw-999",
+                Some("tenant-other"),
+            ))
+            .await
+            .expect("other internal node");
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "exposure"}).to_string(),
+        )
+        .await;
+        // 测试环境未启用中心命令队列：校验、入队、落库完成后在 dispatch 阶段回 503。
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        let now = DateTime::now();
+        let internet_tasks = state
+            .store
+            .pull_lighthouse_tasks("internet", now.clone())
+            .await
+            .expect("pull internet");
+        let internal_tasks = state
+            .store
+            .pull_lighthouse_tasks("internal-gw-001", now.clone())
+            .await
+            .expect("pull internal");
+        let other_tasks = state
+            .store
+            .pull_lighthouse_tasks("internal-gw-999", now)
+            .await
+            .expect("pull other internal");
+        assert_eq!(internet_tasks.len(), 1, "{internet_tasks:?}");
+        assert_eq!(internal_tasks.len(), 1, "{internal_tasks:?}");
+        assert!(
+            other_tasks.is_empty(),
+            "other tenant internal must not get the permit"
+        );
+        let internet_task = &internet_tasks[0];
+        let internal_task = &internal_tasks[0];
+        assert_eq!(internet_task.tenant_id, "tenant-dev");
+        assert_eq!(internet_task.env_id, "env-default");
+        assert_eq!(internet_task.agent_id, "agent-1");
+        assert_eq!(internet_task.mode, "existing_listener");
+        assert!(
+            internet_task.ports.is_empty(),
+            "端口由本次暴露面调查发现，许可不预置：{internet_task:?}"
+        );
+        assert!(internal_task.ports.is_empty());
+        assert_eq!(
+            internet_task.probe_token, internal_task.probe_token,
+            "一次调查共用一张取件号"
+        );
+        assert_ne!(internet_task.probe_id, internal_task.probe_id);
+
+        let commands = state
+            .store
+            .list_commands(None, Some(INVESTIGATE_KIND), 10)
+            .await
+            .expect("list commands");
+        let command = commands.first().expect("command persisted");
+        assert_eq!(command.payload["topic"], "exposure");
+        assert_eq!(
+            command.payload["probe_token"],
+            internet_task.probe_token.as_str()
+        );
+        let lighthouses = command.payload["lighthouses"]
+            .as_array()
+            .expect("lighthouses payload");
+        assert_eq!(lighthouses.len(), 2, "internet + own internal only");
+        let ids: Vec<&str> = lighthouses
+            .iter()
+            .filter_map(|item| item["lighthouse_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["internal-gw-001", "internet"]);
+        assert!(lighthouses.iter().all(|item| item["probe_id"].is_string()));
+    }
+
+    /// 固定端口模式已删除：请求里出现 `probe`（含 `probe.ports`）直接按未知字段拒。
+    #[tokio::test]
+    async fn probe_options_are_rejected() {
+        let state = test_state();
+        seed_agent(&state).await;
+
+        for body in [
+            json!({"topic": "exposure", "probe": {"mode": "existing_listener", "ports": [443]}}),
+            json!({"topic": "exposure", "probe": {"ports": [443]}}),
+            json!({"topic": "disk", "probe": {"ports": [443]}}),
+        ] {
+            let (status, response) = send(&state, "POST", BASE, &body.to_string()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body} => {response}"
+            );
+        }
+    }
+
+    /// 暴露面调查不需要预置端口：自动签发的许可 `ports` 留空，由本次调查发现的监听端口决定。
+    #[tokio::test]
+    async fn exposure_probe_permits_leave_ports_to_discovery() {
+        let mut state = test_state();
+        state.config.light = Some(light_config());
+        seed_agent(&state).await;
+        bind_customer(&state).await;
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internet",
+                LighthouseKind::Internet,
+                "internet",
+                None,
+            ))
+            .await
+            .expect("internet node");
+
+        let (_status, _body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "exposure"}).to_string(),
+        )
+        .await;
+        let tasks = state
+            .store
+            .pull_lighthouse_tasks("internet", DateTime::now())
+            .await
+            .expect("pull lighthouse tasks");
+        let task = tasks.first().expect("queued permit");
+        assert!(
+            task.ports.is_empty(),
+            "端口应留给暴露面调查发现（许可 ports 为空）：{task:?}"
+        );
+        assert_eq!(task.mode, "existing_listener");
+    }
 
     /// 题面闭集 + `path` 不接受：中心侧的下发面只允许「查什么」，不允许指定扫描根。
     #[tokio::test]
