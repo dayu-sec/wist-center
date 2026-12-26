@@ -232,6 +232,39 @@ pub(super) fn gateway_openapi_document(base_url: &str) -> Value {
                     }
                 }
             },
+            "/api/v1/gateway/agent-ca": {
+                "post": {
+                    "summary": "给本网关的 agent CA 公钥签中间 CA 证书",
+                    "description": "中心 CA-G 给网关本地 agent CA 签中间证书（保留 CSR subject，SAN=wist://gateway/<id>），形成 中心 CA → 网关 agent CA → agent 证书 链；共享灯塔按它验链与绑定 gateway_id。",
+                    "tags": ["gateway"],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "type": "object" },
+                                "example": { "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\\n...\\n-----END CERTIFICATE REQUEST-----" }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": object_response("已签的 agent CA 中间证书与中心 CA-G 根证书 PEM"),
+                        "400": error_response("请求体不合法或 CSR 无法解析"),
+                        "401": error_response("缺少或无效的网关客户端证书"),
+                        "500": error_response("内部错误")
+                    }
+                }
+            },
+            "/api/v1/gateway/agent-ca/root": {
+                "get": {
+                    "summary": "取中心 CA-G 根证书（agent 证书链的信任锚）",
+                    "description": "灯塔/网关用本节点 mTLS 身份取中心 CA-G 根证书 PEM，作为验 agent 证书链的唯一信任锚。",
+                    "tags": ["gateway"],
+                    "responses": {
+                        "200": object_response("中心 CA-G 根证书 PEM"),
+                        "401": error_response("缺少或无效的网关客户端证书")
+                    }
+                }
+            },
             "/api/v1/gateway/commands": {
                 "get": {
                     "summary": "轮询规则 / 配置发布命令",
@@ -304,7 +337,7 @@ pub(super) fn gateway_openapi_document(base_url: &str) -> Value {
             "/api/v1/gateway/lighthouse/tasks": {
                 "get": {
                     "summary": "拉取灯塔测试许可",
-                    "description": "灯塔节点出站拉取发给自己的、未过期的测试许可（含 agent、端口、取件号、有效期）。",
+                    "description": "灯塔节点出站拉取发给自己的、未过期的测试许可（含 agent、所属 gateway_id、端口、取件号、有效期）。",
                     "tags": ["gateway"],
                     "parameters": [query_param("lighthouse_id", true, "灯塔 id（必须由当前节点注册）")],
                     "responses": {

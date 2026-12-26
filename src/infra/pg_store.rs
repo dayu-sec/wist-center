@@ -2265,8 +2265,8 @@ impl Store for PgStore {
                 .source_err(StoreReason::Json, "serialize lighthouse task ports")?;
             sqlx::query(
                 "INSERT INTO lighthouse_tasks \
-                    (probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, mode, ports, probe_token, created_at, expires_at, pulled_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+                    (probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, probe_token, created_at, expires_at, pulled_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
                  ON CONFLICT (probe_id) DO NOTHING",
             )
             .bind(&task.probe_id)
@@ -2276,6 +2276,7 @@ impl Store for PgStore {
             .bind(&task.tenant_id)
             .bind(&task.env_id)
             .bind(&task.agent_id)
+            .bind(&task.gateway_id)
             .bind(&task.mode)
             .bind(ports)
             .bind(&task.probe_token)
@@ -2312,7 +2313,7 @@ impl Store for PgStore {
         .await
         .source_raw_err(StoreReason::Sql, "mark lighthouse tasks pulled")?;
         let rows = sqlx::query(
-            "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, mode, ports, \
+            "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, \
                     probe_token, created_at, expires_at, pulled_at \
              FROM lighthouse_tasks \
              WHERE lighthouse_id = $1 AND expires_at > $2 \
@@ -2331,7 +2332,7 @@ impl Store for PgStore {
         filter: &LighthouseTaskFilter,
     ) -> Result<Vec<LighthouseTask>, StoreError> {
         let rows = sqlx::query(
-            "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, mode, ports, \
+            "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, \
                     probe_token, created_at, expires_at, pulled_at \
              FROM lighthouse_tasks \
              WHERE ($1::text IS NULL OR tenant_id = $1) \
@@ -2393,6 +2394,7 @@ fn lighthouse_task_from_row(row: &sqlx::postgres::PgRow) -> Result<LighthouseTas
         tenant_id: row.get("tenant_id"),
         env_id: row.get("env_id"),
         agent_id: row.get("agent_id"),
+        gateway_id: row.get("gateway_id"),
         mode: row.get("mode"),
         ports,
         probe_token: row.get("probe_token"),

@@ -22,6 +22,9 @@ use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 /// `notBefore` 回拨（容忍两端时钟偏差）。
 pub const CLIENT_CERT_NOT_BEFORE_SKEW_SECONDS: i64 = 300;
 
+/// 网关 agent CA 中间证书的默认有效期（秒）：10 年（与网关本地 agent CA 初始有效期一致）。
+pub const AGENT_CA_CERT_TTL_SECONDS: i64 = 10 * 365 * 24 * 60 * 60;
+
 /// URI SAN 前缀：`wist://gateway/<gateway_id>`。
 pub const GATEWAY_URI_PREFIX: &str = "wist://gateway/";
 
@@ -250,6 +253,68 @@ impl GatewayCa {
             gateway_uri: uri,
         })
     }
+
+    /// 用 CSR 里的公钥签一张**网关 agent CA 中间 CA** 证书（中心 CA 下的子 CA）。
+    ///
+    /// 用途：网关在本地继续用自己 agent CA 私钥签 agent 客户端证书（离线可用），
+    /// 中心只给这把 agent CA 公钥背书，形成 `中心 CA-G → 网关 agent CA → agent leaf` 的链。
+    ///
+    /// 约束：
+    /// - **保留 CSR 的 subject**：网关存量 leaf 的 issuer DN 是这个 subject，改成别的字会让
+    ///   老证书链对不上；
+    /// - 只加网关 URI SAN（`wist://gateway/<id>`）标识它属于哪台网关（DN 不动）；
+    /// - `CA:TRUE, pathLen:0` + `keyCertSign/cRLSign`，不带 EKU。
+    pub fn issue_agent_ca_certificate(
+        &self,
+        csr_pem: &str,
+        gateway_id: &str,
+        ttl_seconds: i64,
+    ) -> Result<IssuedGatewayCertificate, String> {
+        if ttl_seconds <= 0 {
+            return Err(format!(
+                "agent CA certificate ttl must be positive, got {ttl_seconds}"
+            ));
+        }
+        if gateway_id.is_empty() {
+            return Err("gateway_id must not be empty".to_string());
+        }
+        let csr = CertificateSigningRequestParams::from_pem(csr_pem)
+            .map_err(|err| format!("failed to parse certificate signing request: {err}"))?;
+
+        let uri = gateway_uri(gateway_id);
+        let mut params = CertificateParams::default();
+        // 保留 CSR 的 subject: 网关存量 leaf 的 issuer DN 必须与它一致。
+        params.distinguished_name = csr.params.distinguished_name.clone();
+        params.subject_alt_names =
+            vec![SanType::URI(uri.clone().try_into().map_err(|_| {
+                format!("gateway URI is not a valid IA5 string: {uri}")
+            })?)];
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - Duration::seconds(CLIENT_CERT_NOT_BEFORE_SKEW_SECONDS);
+        params.not_after = now + Duration::seconds(ttl_seconds);
+        params.serial_number = Some(SerialNumber::from_slice(&random_serial_bytes()?));
+        params.use_authority_key_identifier_extension = true;
+
+        let certificate = params
+            .signed_by(&csr.public_key, &self.issuer, &self.issuer_key)
+            .map_err(|err| format!("failed to sign agent CA certificate: {err}"))?;
+        let certificate_der = certificate.der().to_vec();
+        let (_, parsed) = X509Certificate::from_der(&certificate_der)
+            .map_err(|err| format!("failed to re-parse signed agent CA certificate: {err}"))?;
+        let serial_hex = hex_lower(parsed.raw_serial());
+
+        Ok(IssuedGatewayCertificate {
+            certificate_pem: certificate.pem(),
+            fingerprint_sha256_hex: hex_lower(digest(&SHA256, &certificate_der).as_ref()),
+            certificate_der,
+            serial_hex,
+            not_before: to_rfc3339(params_not_before(certificate.params())),
+            not_after: to_rfc3339(params_not_after(certificate.params())),
+            gateway_uri: uri,
+        })
+    }
 }
 
 /// 仅**校验 CSR 可解析**（不签发）——注册的**前置**校验：坏 CSR 不应白白消耗一次性注册 token。
@@ -434,6 +499,59 @@ mod tests {
     #[test]
     fn verified_identity_rejects_a_certificate_without_a_gateway_uri() {
         assert!(VerifiedGatewayIdentity::from_certificate_der(&[0x00, 0x01]).is_err());
+    }
+
+    #[test]
+    fn issues_an_agent_ca_intermediate_under_the_gateway_ca() {
+        let (ca, _, _) = GatewayCa::generate("Wist Gateway Client CA").expect("ca");
+        // 保留 CSR 的 subject（网关存量 leaf 的 issuer DN 要对得上）。
+        let key = KeyPair::generate().expect("key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "Wist Agent CA");
+        let csr = params
+            .serialize_request(&key)
+            .expect("csr")
+            .pem()
+            .expect("csr pem");
+
+        let issued = ca
+            .issue_agent_ca_certificate(&csr, "gw-7", AGENT_CA_CERT_TTL_SECONDS)
+            .expect("issue agent ca");
+        let (_, parsed) = X509Certificate::from_der(&issued.certificate_der).expect("parse");
+        assert_eq!(
+            parsed
+                .subject()
+                .iter_common_name()
+                .next()
+                .and_then(|cn| cn.as_str().ok()),
+            Some("Wist Agent CA")
+        );
+        let issuer_cn = parsed
+            .issuer()
+            .iter_common_name()
+            .next()
+            .and_then(|cn| cn.as_str().ok());
+        assert_eq!(issuer_cn, Some("Wist Gateway Client CA"));
+        // CA:TRUE, pathLen:0；keyCertSign / cRLSign；URI SAN = wist://gateway/gw-7。
+        let bc = parsed.basic_constraints().expect("bc ext").expect("bc");
+        assert!(bc.value.ca);
+        assert_eq!(bc.value.path_len_constraint, Some(0));
+        let ku = parsed.key_usage().expect("ku ext").expect("ku");
+        assert!(ku.value.key_cert_sign());
+        assert!(ku.value.crl_sign());
+        let san = parsed
+            .subject_alternative_name()
+            .expect("san ext")
+            .expect("san");
+        assert!(
+            san.value
+                .general_names
+                .iter()
+                .any(|name| matches!(name, GeneralName::URI(uri) if *uri == "wist://gateway/gw-7"))
+        );
+        assert!(parsed.extended_key_usage().ok().flatten().is_none());
     }
 
     #[test]

@@ -69,6 +69,11 @@ pub struct LighthouseTask {
     pub tenant_id: String,
     pub env_id: String,
     pub agent_id: String,
+    /// 目标 agent 所属网关（灯塔按它核对认领者证书链上的网关中间 CA）。
+    ///
+    /// 旧数据 / 旧序列化可能没有：默认空 = 不启用 gateway 绑定校验（兼容旧任务）。
+    #[serde(default)]
+    pub gateway_id: String,
     /// 探测模式（v1：`existing_listener`）。
     pub mode: String,
     /// 目标端口（v1：TCP IPv4；已去重）。

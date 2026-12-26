@@ -5162,6 +5162,7 @@ mod tests {
             tenant_id: "tenant-a".to_string(),
             env_id: "env-default".to_string(),
             agent_id: "agent-1".to_string(),
+            gateway_id: "gw-001".to_string(),
             mode: "existing_listener".to_string(),
             ports: vec![443],
             probe_token: "plt_shared".to_string(),

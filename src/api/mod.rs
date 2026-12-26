@@ -31,6 +31,7 @@ pub mod codes;
 mod commands;
 pub mod error;
 pub use error::{ApiError, ProtocolError, ProtocolErrorEnvelope, Severity};
+mod agent_ca;
 mod extract;
 mod gateway_ops;
 /// 网关控制台代理（经 gwlinkd 出站长轮询隧道）。
@@ -494,6 +495,15 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/gateway/credentials:renew",
             post(renew_gateway_credential),
+        )
+        // 网关面：给网关本地 agent CA 公钥签中间 CA 证书（A 方案：中心 CA-G 背书）
+        .route(
+            "/api/v1/gateway/agent-ca",
+            post(agent_ca::sign_gateway_agent_ca),
+        )
+        .route(
+            "/api/v1/gateway/agent-ca/root",
+            get(agent_ca::get_agent_ca_root),
         )
         // 网关面：校验通讯凭据（VerifyGatewayCredentialFlow）。
         // 路径用斜杠形式是历史原因：axum ≤0.7 把段首 `:` 当路径参数，无法与 credentials:renew 共存。

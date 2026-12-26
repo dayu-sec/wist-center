@@ -353,6 +353,7 @@ CREATE TABLE IF NOT EXISTS lighthouse_tasks (
   tenant_id TEXT NOT NULL,
   env_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
+  gateway_id TEXT NOT NULL DEFAULT '',
   mode TEXT NOT NULL,
   ports JSONB NOT NULL DEFAULT '[]'::jsonb,
   probe_token TEXT NOT NULL,
@@ -362,3 +363,4 @@ CREATE TABLE IF NOT EXISTS lighthouse_tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_lighthouse_tasks_pending
   ON lighthouse_tasks (lighthouse_id, expires_at);
+ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS gateway_id TEXT NOT NULL DEFAULT '';

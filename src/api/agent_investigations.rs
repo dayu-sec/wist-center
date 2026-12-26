@@ -480,6 +480,7 @@ async fn resolve_light_probe(
             tenant_id: tenant_id.clone(),
             env_id: env_id.clone(),
             agent_id: agent.agent_id.clone(),
+            gateway_id: gateway_id.to_string(),
             mode: mode.to_string(),
             ports: ports.clone(),
             probe_token: token.clone(),
@@ -1221,6 +1222,9 @@ mod tests {
         assert_eq!(internet_task.tenant_id, "tenant-dev");
         assert_eq!(internet_task.env_id, "env-default");
         assert_eq!(internet_task.agent_id, "agent-1");
+        // A 方案：许可绑定目标 agent 所属网关，灯塔按它核对认领者证书链上的中间 CA。
+        assert_eq!(internet_task.gateway_id, "gw-001");
+        assert_eq!(internal_task.gateway_id, "gw-001");
         assert_eq!(internet_task.mode, "existing_listener");
         assert!(
             internet_task.ports.is_empty(),
