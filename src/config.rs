@@ -254,7 +254,7 @@ pub struct LightConfig {
     pub environment_id: String,
     /// 测试许可的默认 TTL（秒；默认 300，夹 1..=900）。
     pub task_ttl_seconds: u64,
-    /// 单任务最多目标数（默认 16，夹 1..=64）。
+    /// 单任务最多目标数（默认 256，夹 1..=256）。
     pub max_targets: usize,
     /// 开发开关：允许 lighthouse endpoint 使用明文 `http://`（默认 `false`，只收 `https://`）。
     /// 取件号与发现端口会走这条连接，生产不得开启。
@@ -1179,7 +1179,7 @@ fn normalize_light(raw: RawLightConfig) -> Result<Option<LightConfig>, ConfigErr
         environment_id: normalize_optional(raw.environment_id)
             .unwrap_or_else(|| "env-default".to_string()),
         task_ttl_seconds: raw.task_ttl_seconds.unwrap_or(300).clamp(1, 900),
-        max_targets: raw.max_targets.unwrap_or(16).clamp(1, 64),
+        max_targets: raw.max_targets.unwrap_or(256).clamp(1, 256),
         allow_insecure_http: raw.allow_insecure_http.unwrap_or(false),
     }))
 }
@@ -2633,14 +2633,16 @@ max_targets = 999
         let light = config.light.expect("light configured");
         assert_eq!(light.environment_id, "env-default");
         assert_eq!(light.task_ttl_seconds, 900);
-        assert_eq!(light.max_targets, 64);
+        assert_eq!(light.max_targets, 256);
         assert!(!light.allow_insecure_http);
 
         let insecure: RawCenterConfig =
             toml::from_str("[light]\nenabled = true\nallow_insecure_http = true\n").expect("raw");
         let config =
             CenterConfig::from_raw(insecure, Path::new("/tmp/wic-light-insecure")).expect("config");
-        assert!(config.light.expect("light").allow_insecure_http);
+        let light = config.light.expect("light");
+        assert_eq!(light.max_targets, 256, "未配置 max_targets 时默认 256");
+        assert!(light.allow_insecure_http);
 
         let explicit_off: RawCenterConfig =
             toml::from_str("[light]\nenabled = false\n").expect("raw");

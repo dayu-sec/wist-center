@@ -356,7 +356,7 @@ pub async fn pull_lighthouse_tasks(
         .light
         .as_ref()
         .map(|light| light.max_targets)
-        .unwrap_or(16);
+        .unwrap_or(256);
     let views: Vec<Value> = tasks
         .into_iter()
         .map(|task| task_view(task, max_targets))
@@ -632,7 +632,7 @@ mod tests {
                 light: Some(LightConfig {
                     environment_id: "env-default".to_string(),
                     task_ttl_seconds: 300,
-                    max_targets: 16,
+                    max_targets: 256,
                     allow_insecure_http: false,
                 }),
                 listen_addr: "127.0.0.1:3100".to_string(),
@@ -918,7 +918,7 @@ mod tests {
         assert_eq!(tasks.len(), 1, "过期的许可不返回：{body}");
         assert_eq!(tasks[0]["probe_id"], "prb_ok");
         assert_eq!(tasks[0]["targets"][0]["port"], 443);
-        assert_eq!(tasks[0]["max_targets"], 16);
+        assert_eq!(tasks[0]["max_targets"], 256);
         assert_eq!(tasks[0]["probe_token"], "plt_shared");
 
         // 别的 gateway 节点不能拉这台灯塔的许可。

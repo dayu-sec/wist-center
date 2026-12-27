@@ -1140,7 +1140,7 @@ mod tests {
         crate::config::LightConfig {
             environment_id: "env-default".to_string(),
             task_ttl_seconds: 300,
-            max_targets: 16,
+            max_targets: 256,
             allow_insecure_http: false,
         }
     }

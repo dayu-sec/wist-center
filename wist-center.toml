@@ -162,7 +162,7 @@ issuer_public_key_path = ""
 # [light]
 # environment_id = "env-default"      # 与 agent 证书 URI SAN 的 env 段一致
 # task_ttl_seconds = 300
-# max_targets = 16
+# max_targets = 256
 #
 # ── 可选：本进程运行日志（缺省 info / text / stderr；`RUST_LOG` 环境变量优先）──
 # [log]
