@@ -5,6 +5,15 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.60.0-alpha] - 2026-12-27
+
+### 新增
+
+- 灯塔实测改为运行态开关：新增 `GET/PUT /api/v1/admin/light/settings`（默认开启、热生效），
+  关闭时 `exposure` 调查不再入队许可（回执 `reason=light_disabled`），灯塔拉取返回空任务。
+- 办公灯塔（`gateways.light_enabled`，取自 gwlinkd 上报的 `X-Wist-Light-Enabled`）按网关
+  运行态决定是否入队/拒绝拉取；移除 `[light].internet_gateways` 白名单与转发授权。
+
 ## [0.59.0-alpha] - 2026-12-27
 
 ### 新增
