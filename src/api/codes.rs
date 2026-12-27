@@ -134,6 +134,7 @@ codes! {
     INVALID_WINDOW => "invalid_window",
     LIGHT_NOT_CONFIGURED => "light_not_configured",
     LIGHT_REGISTER_FAILED => "light_register_failed",
+    LIGHT_SETTINGS_UNAVAILABLE => "light_settings_unavailable",
     LIGHTHOUSE_NODE_CONFLICT => "lighthouse_node_conflict",
     LIGHTHOUSE_NODE_FORBIDDEN => "lighthouse_node_forbidden",
     LIGHTHOUSE_NODE_NOT_FOUND => "lighthouse_node_not_found",

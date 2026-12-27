@@ -75,6 +75,9 @@ pub struct CenterStoreSnapshot {
     /// 灯塔测试许可队列（按 created_at 追加）。
     #[serde(default)]
     pub lighthouse_tasks: Vec<LighthouseTask>,
+    /// 中心灯塔实测运行态开关（全局单例；缺省 = 开启）。
+    #[serde(default)]
+    pub light_settings: Option<StoredLightSettings>,
 }
 
 /// 一条排队中的网关代理请求（映射模型无对应物：纯传输态，TTL 后清理）。
@@ -646,6 +649,45 @@ pub struct StoredGateway {
     /// 隔离原因（人写的交接说明，可空）。只在 `quarantined_at` 非空时有意义。
     #[serde(default)]
     pub quarantine_reason: Option<String>,
+    /// 网关运行态报告：本网关集成的办公灯塔是否启用（缺省 / 老网关切为 `true`）。
+    #[serde(default = "default_light_enabled")]
+    pub light_enabled: bool,
+}
+
+fn default_light_enabled() -> bool {
+    true
+}
+
+/// 中心灯塔实测开关的固定单例主键。
+pub const DEFAULT_LIGHT_SETTINGS_ID: &str = "default";
+
+/// 中心灯塔实测运行态开关（全局单例；管理面热切换，不重启服务）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredLightSettings {
+    #[serde(default = "default_light_settings_id")]
+    pub setting_id: String,
+    /// 是否启用中心灯塔实测（缺省 / 未设置 = 开启）。
+    #[serde(default = "default_light_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_light_settings_id() -> String {
+    DEFAULT_LIGHT_SETTINGS_ID.to_string()
+}
+
+impl Default for StoredLightSettings {
+    fn default() -> Self {
+        Self {
+            setting_id: DEFAULT_LIGHT_SETTINGS_ID.to_string(),
+            enabled: true,
+            updated_by: String::new(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 impl StoredGateway {
@@ -697,6 +739,7 @@ impl StoredGateway {
             archived_at: None,
             quarantined_at: None,
             quarantine_reason: None,
+            light_enabled: true,
         }
     }
 }
@@ -817,6 +860,12 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         gateway_id: &str,
         public_base_url: &str,
     ) -> Result<(), StoreError>;
+    /// 记录网关运行态上报的办公灯塔开关（`gateway_id` 未命中返回 `false`）。
+    async fn set_gateway_light_enabled(
+        &self,
+        gateway_id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError>;
     /// 创建网关实例：gateway_id 已存在 → `Err(Conflict)`；否则以空 instance_id 接入。
     /// token 非空则存 `sha256(token)`，空 token → 空 hash（无凭证网关无法上报）。
     async fn create_gateway(
@@ -1167,6 +1216,13 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         &self,
         filter: &LighthouseTaskFilter,
     ) -> Result<Vec<LighthouseTask>, StoreError>;
+
+    // ── 灯塔实测运行态开关 ─────────────────────────────────────────────
+
+    /// 读取中心灯塔实测开关（未设置 → `None`，调用方按默认开启处理）。
+    async fn get_light_settings(&self) -> Result<Option<StoredLightSettings>, StoreError>;
+    /// 写入 / 覆盖中心灯塔实测开关（单例行）。
+    async fn save_light_settings(&self, settings: &StoredLightSettings) -> Result<(), StoreError>;
 }
 
 impl FileStore {
@@ -1530,6 +1586,21 @@ impl FileStore {
             gateway.quarantined_at = quarantined_at;
             // 解除隔离时原因一并清掉，否则页面会显示「已解除但还挂着旧原因」。
             gateway.quarantine_reason = reason;
+            true
+        })
+    }
+
+    /// 记录网关运行态上报的办公灯塔开关（同步，供测试与 trait 委托）。
+    pub fn set_gateway_light_enabled(
+        &self,
+        gateway_id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        self.update(|snapshot| {
+            let Some(stored) = snapshot.gateways.get_mut(gateway_id) else {
+                return false;
+            };
+            stored.light_enabled = enabled;
             true
         })
     }
@@ -2762,6 +2833,14 @@ impl Store for FileStore {
         Ok(())
     }
 
+    async fn set_gateway_light_enabled(
+        &self,
+        gateway_id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        FileStore::set_gateway_light_enabled(self, gateway_id, enabled)
+    }
+
     async fn set_gateway_archived(
         &self,
         gateway_id: &str,
@@ -3279,6 +3358,19 @@ impl Store for FileStore {
             tasks.truncate(filter.limit);
         }
         Ok(tasks)
+    }
+
+    async fn get_light_settings(&self) -> Result<Option<StoredLightSettings>, StoreError> {
+        let snapshot = self.load()?;
+        Ok(snapshot.light_settings)
+    }
+
+    async fn save_light_settings(&self, settings: &StoredLightSettings) -> Result<(), StoreError> {
+        let settings = settings.clone();
+        self.update(|snapshot| {
+            snapshot.light_settings = Some(settings);
+        })?;
+        Ok(())
     }
 }
 

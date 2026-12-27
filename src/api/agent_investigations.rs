@@ -384,6 +384,15 @@ async fn resolve_light_probe(
             view: None,
         });
     };
+    // 灯塔实测运行态总开关：关闭后不再签发许可（切换热生效，无需重启）。
+    if !super::light_settings::effective_light_enabled(state).await {
+        log::info!(
+            "event=LightProbeSkipped gateway_id={} agent_id={} reason=\"light_disabled\"",
+            gateway_id,
+            agent.agent_id
+        );
+        return Ok(skipped("light_disabled"));
+    }
     let mode = crate::infra::light::MODE_EXISTING_LISTENER;
     // 端口由本次暴露面调查发现：许可 `ports` 留空，由 agentd 把发现到的监听端口随灯塔认领提交；
     // 中心不在签发前挑选 / 要求填写端口。
@@ -423,15 +432,34 @@ async fn resolve_light_probe(
             .into_response());
         }
     };
+    let gateways = match state.store.list_gateways().await {
+        Ok(gateways) => gateways,
+        Err(err) => {
+            return Err(ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY_INSTANCES_LOAD_FAILED,
+                "failed to load gateways",
+                err.display_chain(),
+            )
+            .into_response());
+        }
+    };
+    let gateway_light_enabled = |gateway_id: &str| {
+        gateways
+            .iter()
+            .find(|gateway| gateway.gateway_id == gateway_id)
+            .is_none_or(|gateway| gateway.light_enabled)
+    };
     let targets: Vec<LighthouseNode> = nodes
         .into_iter()
         .filter(|node| match node.kind {
-            // 互联网灯塔只选还在 allowlist 里的节点（allowlist 被改后不再入队）。
-            LighthouseKind::Internet => light_config
-                .internet_gateways
-                .iter()
-                .any(|id| id == &node.node_gateway_id),
-            LighthouseKind::Internal => node.tenant_id.as_deref() == Some(tenant_id.as_str()),
+            // 独立部署的 wist-light-stack 都是共享互联网灯塔，入队时全部收。
+            LighthouseKind::Internet => true,
+            // 办公灯塔按网关运行态开关：关闭的网关不再入队。
+            LighthouseKind::Internal => {
+                node.tenant_id.as_deref() == Some(tenant_id.as_str())
+                    && gateway_light_enabled(&node.node_gateway_id)
+            }
         })
         .collect();
     if targets.is_empty() {
@@ -1113,7 +1141,6 @@ mod tests {
             environment_id: "env-default".to_string(),
             task_ttl_seconds: 300,
             max_targets: 16,
-            internet_gateways: vec!["gw-001".to_string()],
             allow_insecure_http: false,
         }
     }
@@ -1258,6 +1285,85 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["internal-gw-001", "internet"]);
         assert!(lighthouses.iter().all(|item| item["probe_id"].is_string()));
+    }
+
+    /// 运行态总开关：关闭后不再向灯塔队列入队许可（切换热生效）。
+    #[tokio::test]
+    async fn runtime_light_switch_off_skips_exposure_permits() {
+        let mut state = test_state();
+        state.config.light = Some(light_config());
+        seed_agent(&state).await;
+        bind_customer(&state).await;
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internet",
+                LighthouseKind::Internet,
+                "internet",
+                None,
+            ))
+            .await
+            .expect("internet node");
+        state
+            .store
+            .save_light_settings(&crate::infra::StoredLightSettings {
+                setting_id: crate::infra::DEFAULT_LIGHT_SETTINGS_ID.to_string(),
+                enabled: false,
+                updated_by: "tester".to_string(),
+                updated_at: DateTime::now().to_chrono().to_rfc3339(),
+            })
+            .await
+            .expect("disable light");
+
+        let (status, _body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "exposure"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let tasks = state
+            .store
+            .list_lighthouse_tasks(&crate::infra::LighthouseTaskFilter::default())
+            .await
+            .expect("list permits");
+        assert!(tasks.is_empty(), "关闭后不应入队许可：{tasks:?}");
+    }
+
+    /// 管理面运行态开关：默认开启、PUT 落库热生效。
+    #[tokio::test]
+    async fn light_settings_api_toggles_at_runtime() {
+        let state = test_state();
+        let settings_url = "/api/v1/admin/light/settings";
+        let (status, body) = send(&state, "GET", settings_url, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], true, "缺省应开启：{body}");
+
+        let (status, body) = send(
+            &state,
+            "PUT",
+            settings_url,
+            &json!({"enabled": false, "requested_by": "admin"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false, "{body}");
+        assert_eq!(body["updated_by"], "admin", "{body}");
+
+        let (status, body) = send(&state, "GET", settings_url, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false, "热生效结果应持久：{body}");
+
+        let (status, body) = send(
+            &state,
+            "PUT",
+            settings_url,
+            &json!({"enabled": true, "requested_by": ""}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "requested_by_required");
     }
 
     /// 固定端口模式已删除：请求里出现 `probe`（含 `probe.ports`）直接按未知字段拒。

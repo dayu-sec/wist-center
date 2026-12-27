@@ -17,8 +17,8 @@ use super::{
     GatewayBindingAuditEvent, GatewayCustomerBindingRecord, GatewayStatusUpdate, JobProgress,
     JobRecord, LifecycleEvent, LighthouseKind, LighthouseNode, LighthouseTask,
     LighthouseTaskFilter, ReleaseRecord, ReleaseWpInsIdError, Store, StoredAgent,
-    StoredEnrollmentToken, StoredGateway, StoredGatewayCredentialStatus, UpgradePlanRecord,
-    lighthouse_task_retention_cutoff, normalize_upgrade_plan, sha256_hex,
+    StoredEnrollmentToken, StoredGateway, StoredGatewayCredentialStatus, StoredLightSettings,
+    UpgradePlanRecord, lighthouse_task_retention_cutoff, normalize_upgrade_plan, sha256_hex,
 };
 
 #[derive(Debug, Clone)]
@@ -108,6 +108,7 @@ struct GatewayRow {
     archived_at: Option<chrono::DateTime<chrono::Utc>>,
     quarantined_at: Option<chrono::DateTime<chrono::Utc>>,
     quarantine_reason: Option<String>,
+    light_enabled: bool,
 }
 
 /// 旧库里的历史值（`Running` 改名成 `Linked`；`Failed` 已从契约删除）在这里归一：
@@ -235,6 +236,7 @@ impl GatewayRow {
                 DateTime::from_rfc3339(&value.to_rfc3339()).unwrap_or_else(DateTime::now)
             }),
             quarantine_reason: self.quarantine_reason,
+            light_enabled: self.light_enabled,
         }
     }
 }
@@ -347,7 +349,7 @@ const GATEWAY_COLUMNS: &str = "gateway_id, instance_id, credential_token_hash, \
                                memory_total_bytes, load_1m, load_5m, load_15m, \
                                disk_usage_percent, disk_total_bytes, disk_available_bytes, \
                                lifecycle_state, initialized_at, created_at, last_seen_at, \
-                               archived_at, quarantined_at, quarantine_reason";
+                               archived_at, quarantined_at, quarantine_reason, light_enabled";
 
 /// Upsert 一台 Agent 的运行状态。
 ///
@@ -544,6 +546,20 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await
         .source_raw_err(StoreReason::Sql, "set gateway quarantined_at")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_gateway_light_enabled(
+        &self,
+        gateway_id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query("UPDATE gateways SET light_enabled = $2 WHERE gateway_id = $1")
+            .bind(gateway_id)
+            .bind(enabled)
+            .execute(&self.pool)
+            .await
+            .source_raw_err(StoreReason::Sql, "set gateway light_enabled")?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -2349,6 +2365,53 @@ impl Store for PgStore {
         .await
         .source_raw_err(StoreReason::Sql, "list lighthouse tasks")?;
         rows.iter().map(lighthouse_task_from_row).collect()
+    }
+
+    async fn get_light_settings(&self) -> Result<Option<StoredLightSettings>, StoreError> {
+        let row = sqlx::query(
+            "SELECT setting_id, enabled, updated_by, updated_at \
+             FROM light_settings WHERE setting_id = $1",
+        )
+        .bind(super::DEFAULT_LIGHT_SETTINGS_ID)
+        .fetch_optional(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "load light settings")?;
+        match row {
+            Some(row) => Ok(Some(light_settings_from_row(&row))),
+            None => Ok(None),
+        }
+    }
+
+    async fn save_light_settings(&self, settings: &StoredLightSettings) -> Result<(), StoreError> {
+        let updated_at = DateTime::from_rfc3339(&settings.updated_at)
+            .unwrap_or_else(DateTime::now)
+            .to_chrono();
+        sqlx::query(
+            "INSERT INTO light_settings (setting_id, enabled, updated_by, updated_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (setting_id) DO UPDATE SET \
+                enabled = EXCLUDED.enabled, \
+                updated_by = EXCLUDED.updated_by, \
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&settings.setting_id)
+        .bind(settings.enabled)
+        .bind(&settings.updated_by)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await
+        .source_raw_err(StoreReason::Sql, "save light settings")?;
+        Ok(())
+    }
+}
+
+fn light_settings_from_row(row: &sqlx::postgres::PgRow) -> StoredLightSettings {
+    let updated_at: chrono::DateTime<chrono::Utc> = row.get("updated_at");
+    StoredLightSettings {
+        setting_id: row.get("setting_id"),
+        enabled: row.get("enabled"),
+        updated_by: row.get("updated_by"),
+        updated_at: updated_at.to_rfc3339(),
     }
 }
 

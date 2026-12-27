@@ -87,16 +87,6 @@ fn normalize_optional(raw: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// 共享互联网灯塔会拉取**所有租户**的许可：只允许 `[light].internet_gateways` 里列出的
-/// gateway 节点注册 / 拉取（空 = 一个都不允许，普通租户网关不能变成共享灯塔）。
-fn internet_gateway_allowed(state: &ApiState, gateway_id: &str) -> bool {
-    state
-        .config
-        .light
-        .as_ref()
-        .is_some_and(|light| light.internet_gateways.iter().any(|id| id == gateway_id))
-}
-
 /// 注册 / 更新一个灯塔节点。
 pub async fn register_lighthouse_node(
     State(state): State<ApiState>,
@@ -138,16 +128,7 @@ pub async fn register_lighthouse_node(
     if let Err(message) = validate_lighthouse_endpoint(&endpoint, allow_insecure_http) {
         return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
     }
-    if kind == LighthouseKind::Internet && !internet_gateway_allowed(&state, &identity.gateway_id) {
-        return ApiError::forbidden(
-            codes::LIGHTHOUSE_NODE_FORBIDDEN,
-            format!(
-                "gateway {} is not allowed to register an internet lighthouse",
-                identity.gateway_id
-            ),
-        )
-        .into_response();
-    }
+
     let tenant_id = match kind {
         LighthouseKind::Internet => None,
         LighthouseKind::Internal => {
@@ -263,6 +244,10 @@ pub async fn pull_lighthouse_tasks(
     if let Err(message) = validate_lighthouse_identifier("lighthouse_id", &query.lighthouse_id) {
         return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
     }
+    // 灯塔实测运行态总开关：关闭后不再下发许可（返回空列表，等开关打开后再恢复）。
+    if !super::light_settings::effective_light_enabled(&state).await {
+        return (StatusCode::OK, Json(json!({ "tasks": [] }))).into_response();
+    }
     let node = match state.store.get_lighthouse_node(&query.lighthouse_id).await {
         Ok(Some(node)) => node,
         Ok(None) => {
@@ -290,18 +275,31 @@ pub async fn pull_lighthouse_tasks(
         )
         .into_response();
     }
-    // 复核授权：allowlist 可能在节点注册后被修改；互联网灯塔每次都重查。
-    if node.kind == LighthouseKind::Internet
-        && !internet_gateway_allowed(&state, &identity.gateway_id)
-    {
-        return ApiError::forbidden(
-            codes::LIGHTHOUSE_NODE_FORBIDDEN,
-            format!(
-                "gateway {} is not allowed to pull an internet lighthouse",
-                identity.gateway_id
-            ),
-        )
-        .into_response();
+
+    // 办公灯塔按网关运行态开关：关闭后拒绝拉取（恢复后热生效，无需重启）。
+    if node.kind == LighthouseKind::Internal {
+        match state.store.get_gateway(&identity.gateway_id).await {
+            Ok(Some(gateway)) if !gateway.light_enabled => {
+                return ApiError::forbidden(
+                    codes::LIGHTHOUSE_NODE_FORBIDDEN,
+                    format!(
+                        "gateway {} has disabled its office lighthouse",
+                        identity.gateway_id
+                    ),
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return ApiError::internal_with(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    codes::LIGHTHOUSE_STORE_UNAVAILABLE,
+                    "failed to load gateway light settings",
+                    err.display_chain(),
+                )
+                .into_response();
+            }
+        }
     }
     // 办公灯塔的租户必须与当前网关-客户绑定一致：绑定变更后先重新注册（拉取跟随新租户）。
     if node.kind == LighthouseKind::Internal {
@@ -577,6 +575,7 @@ mod tests {
                 )
                 .expect("credential");
         }
+
         let store: Arc<dyn Store> = Arc::new(store);
         let artifact_store: Arc<dyn crate::infra::ArtifactStore> =
             Arc::new(LocalArtifactStore::new(
@@ -591,7 +590,6 @@ mod tests {
                     environment_id: "env-default".to_string(),
                     task_ttl_seconds: 300,
                     max_targets: 16,
-                    internet_gateways: vec!["gw-002".to_string()],
                     allow_insecure_http: false,
                 }),
                 listen_addr: "127.0.0.1:3100".to_string(),
@@ -713,18 +711,6 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["error"]["code"], "certificate_required");
 
-        // 共享互联网灯塔会拉全租户许可：没在 [light].internet_gateways 里的网关不能注册。
-        let (status, body) = send(
-            &state,
-            "POST",
-            "/api/v1/gateway/lighthouse/nodes",
-            &json!({"kind": "internet", "endpoint": "https://light.example"}).to_string(),
-            Some(identity_for("gw-001")),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"]["code"], "lighthouse_node_forbidden");
-
         let (status, body) = send(
             &state,
             "POST",
@@ -782,7 +768,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
-        // 共享互联网灯塔不需要客户绑定（仅 allowlist 里的网关可注册）。
+        // 共享互联网灯塔不需要客户绑定（独立的 wist-light-stack 注册 kind=internet）。
         let (status, body) = send(
             &state,
             "POST",
@@ -905,11 +891,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internet_pull_requires_allowlist_and_internal_pull_requires_current_binding() {
+    async fn internet_lighthouse_pull_and_internal_pull_requires_current_binding() {
         let state = test_state();
         let now = DateTime::now();
 
-        // 互联网灯塔已登记在 gw-002（allowlist 里），gw-001 既不能注册也不能拉。
         let (status, body) = send(
             &state,
             "POST",
@@ -1019,33 +1004,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-
-        // allowlist 外的 gw-001 即使构造出 internet 节点也拉不到。
-        state
-            .store
-            .upsert_lighthouse_node(&LighthouseNode {
-                lighthouse_id: "internet-rogue".to_string(),
-                node_gateway_id: "gw-001".to_string(),
-                kind: LighthouseKind::Internet,
-                vantage_id: "internet-rogue".to_string(),
-                tenant_id: None,
-                endpoint: "https://rogue.example".to_string(),
-                ca_pem: None,
-                registered_at: now.clone(),
-                updated_at: now,
-            })
-            .await
-            .expect("rogue node");
-        let (status, body) = send(
-            &state,
-            "GET",
-            "/api/v1/gateway/lighthouse/tasks?lighthouse_id=internet-rogue",
-            "",
-            Some(identity_for("gw-001")),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"]["code"], "lighthouse_node_forbidden");
     }
 
     #[tokio::test]

@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS gateways (
   initialized_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_seen_at TIMESTAMPTZ,
-  archived_at TIMESTAMPTZ
+  archived_at TIMESTAMPTZ,
+  light_enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
 
 -- 幂等补列（既有库）：新建库的 CREATE 已含该列，老库靠这条补上（网关对外域名）。
@@ -71,6 +72,9 @@ ALTER TABLE gateways ADD COLUMN IF NOT EXISTS quarantine_reason TEXT;
 -- 避免客户端重建慢半拍就被打成 401（旧值 = 空串/NULL，即无宽限）。
 ALTER TABLE gateways ADD COLUMN IF NOT EXISTS previous_credential_token_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE gateways ADD COLUMN IF NOT EXISTS previous_credential_valid_until TIMESTAMPTZ;
+
+-- 幂等补列（既有库）：网关运行态报告的本网关办公灯塔开关（缺省开启）。
+ALTER TABLE gateways ADD COLUMN IF NOT EXISTS light_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- 网关-客户绑定（映射模型 GatewayCustomerBinding）：
 --   customer_id 是**权威值**；revision 在换绑时递增；applied_* 由网关状态上报回填。
@@ -364,3 +368,12 @@ CREATE TABLE IF NOT EXISTS lighthouse_tasks (
 CREATE INDEX IF NOT EXISTS idx_lighthouse_tasks_pending
   ON lighthouse_tasks (lighthouse_id, expires_at);
 ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS gateway_id TEXT NOT NULL DEFAULT '';
+
+-- 中心灯塔实测运行态开关（全局单例；管理面热切换，不重启服务）。
+-- 未写入行 = 默认开启（enabled = TRUE）。
+CREATE TABLE IF NOT EXISTS light_settings (
+  setting_id TEXT PRIMARY KEY,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

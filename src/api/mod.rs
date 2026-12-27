@@ -38,6 +38,8 @@ mod gateway_ops;
 mod gateway_proxy_api;
 mod install;
 mod interface_specs;
+/// 中心灯塔实测运行态开关（管理面热切换）。
+mod light_settings;
 /// 灯塔节点注册与测试许可拉取（网关面）。
 mod lighthouse;
 /// 开放面探活 + OpenAPI 文档（管理面「接口可用性」页的数据源）。
@@ -614,6 +616,12 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/lighthouse/tasks",
             get(lighthouse::admin_list_lighthouse_tasks),
+        )
+        // 管理面：中心灯塔实测运行态开关（热生效，不重启）
+        .route(
+            "/api/v1/admin/light/settings",
+            get(light_settings::view_light_settings)
+                .put(light_settings::update_light_settings),
         )
         // 网关面：控制台代理（gwlinkd 长轮询 + 结果回填，mTLS）
         .route(

@@ -41,6 +41,22 @@ const GATEWAY_AUTH_SCOPE: &str = "gateway";
 /// 注册自携带 token 鉴权，无网关身份可查，独立限流桶防 token 暴力枚举。
 const GATEWAY_REGISTER_SCOPE: &str = "gateway-register";
 
+/// 网关状态上报携带的运行态办公灯塔开关（gwlinkd 从网关自述面转报）。
+fn reported_light_enabled(headers: &HeaderMap) -> Option<bool> {
+    headers
+        .get("x-wist-light-enabled")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|value| match value {
+            "true" => Some(true),
+            "false" => Some(false),
+            other => {
+                log::warn!("ignored invalid X-Wist-Light-Enabled header: {other:?}");
+                None
+            }
+        })
+}
+
 /// 允许 Gateway Web 以 Authorization Header 直接调用初始化端点。
 /// 该端点不使用 Cookie，因此使用通配来源不会扩大用户会话权限；Token 仍只在 Header 中传输。
 /// 处理浏览器对 Gateway 初始化请求的 Authorization 预检。
@@ -971,6 +987,7 @@ pub async fn submit_gateway_status(
     State(state): State<ApiState>,
     identity: Option<Extension<VerifiedGatewayIdentity>>,
     client: PeerConnectInfo,
+    headers: HeaderMap,
     ApiJson(input): ApiJson<ReportGatewayStatus>,
 ) -> Response {
     let client_key = rate_limit::client_key(client);
@@ -1015,6 +1032,20 @@ pub async fn submit_gateway_status(
                 disk_available_bytes: input.disk_available_bytes,
             };
             let update_result = state.store.upsert_gateway_status(&update).await;
+            if let Some(enabled) = reported_light_enabled(&headers) {
+                if let Err(err) = state
+                    .store
+                    .set_gateway_light_enabled(&input.gateway_id, enabled)
+                    .await
+                {
+                    log::warn!(
+                        "event=GatewayLightEnabledPersistFailed gateway_id={} enabled={} error={}",
+                        input.gateway_id,
+                        enabled,
+                        err.display_chain()
+                    );
+                }
+            }
             if let Err(err) = update_result {
                 return super::error::internal_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3087,6 +3118,44 @@ mod tests {
             .await
             .expect("plan");
         assert_eq!(plan.activate, None, "① upgrade 不带 activate");
+    }
+
+    /// 「弱口令字典下发」：独立字典库是单制品（无平台概念），即便网关声明了平台也要派生
+    /// 地址 + 摘要；`artifacts` 为空（不按平台挑），也不带 `activate`。
+    #[tokio::test]
+    async fn weak_password_push_plan_resolves_platform_agnostic_artifact() {
+        let digest = "4560040fb4599cebae942cff1060d8f9fd03f4776acadf16a9fe695300456a5d";
+        let state = provision_state("link-tok-weak-password-push");
+        let url = "https://center.example/api/v1/releases/artifact/wist-weak-passwords/0.1.0/wist-weak-passwords-0.1.0.tar.gz";
+        state
+            .store
+            .publish_release("wist-weak-passwords", "0.1.0", url, Some(digest), None)
+            .await
+            .expect("publish weak password release");
+        seed_rolling_plan(
+            &state,
+            wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY,
+            r#"{"targets":[{"component":"wist-weak-passwords","target_version":"0.1.0"}]}"#,
+            "gw-w",
+        )
+        .await;
+
+        let plan = super::upgrade_plan_for(&state, "gw-w", Some("aarch64-apple-darwin"))
+            .await
+            .expect("plan");
+        assert_eq!(
+            plan.action.as_deref(),
+            Some(wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY)
+        );
+        assert_eq!(plan.component.as_deref(), Some("wist-weak-passwords"));
+        assert_eq!(plan.to_version.as_deref(), Some("0.1.0"));
+        assert_eq!(plan.artifact_url.as_deref(), Some(url));
+        assert_eq!(plan.artifact_sha256.as_deref(), Some(digest));
+        assert!(
+            plan.artifacts.is_empty(),
+            "弱口令字典是单制品：不按平台挑，也不带多平台清单"
+        );
+        assert_eq!(plan.activate, None);
     }
 
     /// gwlinkd 自更新例外：① 升级计划也给它**带摘要**（自更新要校验自己覆盖的字节），

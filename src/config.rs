@@ -256,9 +256,6 @@ pub struct LightConfig {
     pub task_ttl_seconds: u64,
     /// 单任务最多目标数（默认 16，夹 1..=64）。
     pub max_targets: usize,
-    /// 允许注册共享互联网灯塔（`kind = internet`）并拉取全租户许可的 gateway 节点 id。
-    /// **空 = 禁止任何 gateway 注册互联网灯塔**（普通租户网关不能变成共享灯塔）。
-    pub internet_gateways: Vec<String>,
     /// 开发开关：允许 lighthouse endpoint 使用明文 `http://`（默认 `false`，只收 `https://`）。
     /// 取件号与发现端口会走这条连接，生产不得开启。
     pub allow_insecure_http: bool,
@@ -731,8 +728,6 @@ struct RawLightConfig {
     environment_id: Option<String>,
     task_ttl_seconds: Option<u64>,
     max_targets: Option<usize>,
-    /// 逗号分隔的 gateway 节点 id：允许其注册 / 拉取共享互联网灯塔。
-    internet_gateways: Option<String>,
     /// 开发开关：允许明文 `http://` 灯塔 endpoint（默认关闭）。
     allow_insecure_http: Option<bool>,
 }
@@ -1176,39 +1171,15 @@ fn normalize_light(raw: RawLightConfig) -> Result<Option<LightConfig>, ConfigErr
         || raw.environment_id.is_some()
         || raw.task_ttl_seconds.is_some()
         || raw.max_targets.is_some()
-        || raw.internet_gateways.is_some()
         || raw.allow_insecure_http.is_some();
     if !has_values || raw.enabled == Some(false) {
         return Ok(None);
-    }
-    let mut internet_gateways: Vec<String> = Vec::new();
-    for item in raw
-        .internet_gateways
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-    {
-        let item = item.trim();
-        if item.is_empty() || internet_gateways.iter().any(|known| known == item) {
-            continue;
-        }
-        if item.len() > 128
-            || !item
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
-        {
-            return Err(config_validation(format!(
-                "light.internet_gateways contains an invalid gateway id: {item:?}"
-            )));
-        }
-        internet_gateways.push(item.to_string());
     }
     Ok(Some(LightConfig {
         environment_id: normalize_optional(raw.environment_id)
             .unwrap_or_else(|| "env-default".to_string()),
         task_ttl_seconds: raw.task_ttl_seconds.unwrap_or(300).clamp(1, 900),
         max_targets: raw.max_targets.unwrap_or(16).clamp(1, 64),
-        internet_gateways,
         allow_insecure_http: raw.allow_insecure_http.unwrap_or(false),
     }))
 }
@@ -2655,7 +2626,6 @@ known_roles = ["api"]
 enabled = true
 task_ttl_seconds = 9999
 max_targets = 999
-internet_gateways = "gw-b, gw-a,gw-b,, "
 "#,
         )
         .expect("raw");
@@ -2664,7 +2634,6 @@ internet_gateways = "gw-b, gw-a,gw-b,, "
         assert_eq!(light.environment_id, "env-default");
         assert_eq!(light.task_ttl_seconds, 900);
         assert_eq!(light.max_targets, 64);
-        assert_eq!(light.internet_gateways, vec!["gw-b", "gw-a"]);
         assert!(!light.allow_insecure_http);
 
         let insecure: RawCenterConfig =
@@ -2672,11 +2641,6 @@ internet_gateways = "gw-b, gw-a,gw-b,, "
         let config =
             CenterConfig::from_raw(insecure, Path::new("/tmp/wic-light-insecure")).expect("config");
         assert!(config.light.expect("light").allow_insecure_http);
-
-        let bad_gateway: RawCenterConfig =
-            toml::from_str("[light]\nenabled = true\ninternet_gateways = \"gw-a, bad id\"\n")
-                .expect("raw");
-        assert!(CenterConfig::from_raw(bad_gateway, Path::new("/tmp")).is_err());
 
         let explicit_off: RawCenterConfig =
             toml::from_str("[light]\nenabled = false\n").expect("raw");
