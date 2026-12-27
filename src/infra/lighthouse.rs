@@ -53,11 +53,24 @@ pub struct LighthouseNode {
     /// agentd 验证灯塔服务器证书的信任锚（PEM，可选）。
     #[serde(default)]
     pub ca_pem: Option<String>,
-    /// 灯塔侧所在网段 CIDR（可选；注册时上报，下发给 agentd 用于报告表述）。
+    /// 灯塔侧所在网段 CIDR（可选；仅 internal 灯塔生效，internet 灯塔忽略）。
     #[serde(default)]
     pub network: Option<String>,
     pub registered_at: DateTime,
     pub updated_at: DateTime,
+}
+
+impl LighthouseNode {
+    /// 生效的灯塔侧网段：仅 `internal` 灯塔有效；`internet` 灯塔忽略。
+    ///
+    /// 互联网灯塔的「侧」就是公网，宿主默认路由网卡通常是云 VPC 私网，不能代表灯塔侧网络。
+    pub fn effective_network(&self) -> Option<&str> {
+        (self.kind == LighthouseKind::Internal)
+            .then(|| self.network.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
 }
 
 /// 灯塔队列里的一条测试许可。

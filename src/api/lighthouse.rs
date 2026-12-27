@@ -122,12 +122,18 @@ pub async fn register_lighthouse_node(
     if let Err(message) = validate_lighthouse_identifier("vantage_id", &vantage_id) {
         return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
     }
-    let network = normalize_optional(input.network);
-    if let Some(network) = network.as_deref()
+    let requested_network = normalize_optional(input.network);
+    if let Some(network) = requested_network.as_deref()
         && let Err(message) = validate_lighthouse_network(network)
     {
         return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
     }
+    // 互联网灯塔没有「灯塔侧私网网段」语义（其侧就是公网）；旧客户端上报也忽略，
+    // 注册时顺带把历史脏值清掉（upsert 会覆盖 network）。
+    let network = match kind {
+        LighthouseKind::Internet => None,
+        LighthouseKind::Internal => requested_network,
+    };
     let endpoint = input.endpoint.trim().to_string();
     let allow_insecure_http = state
         .config
@@ -384,7 +390,7 @@ fn admin_lighthouse_node_view(node: &LighthouseNode) -> Value {
         "vantage_id": node.vantage_id,
         "tenant_id": node.tenant_id,
         "endpoint": node.endpoint,
-        "network": node.network,
+        "network": node.effective_network(),
         "registered_at": node.registered_at,
         "updated_at": node.updated_at,
     })
@@ -846,17 +852,27 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
         // 共享互联网灯塔不需要客户绑定（独立的 wist-light-stack 注册 kind=internet）。
+        // 互联网灯塔的 network 会被忽略（其侧就是公网，不应上报 VPC 私网网段）。
         let (status, body) = send(
             &state,
             "POST",
             "/api/v1/gateway/lighthouse/nodes",
-            &json!({"kind": "internet", "endpoint": "https://light.example"}).to_string(),
+            &json!({
+                "kind": "internet",
+                "endpoint": "https://light.example",
+                "network": "10.168.0.0/24"
+            })
+            .to_string(),
             Some(identity_for("gw-002")),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["lighthouse_id"], "internet");
         assert_eq!(body["tenant_id"], Value::Null);
+        assert!(
+            body["network"].is_null(),
+            "internet 灯塔注册时应忽略 network：{body}"
+        );
 
         // 已被注册的 kind 不可变：internal 不能原地改成 internet（否则会拿全租户许可）。
         state
@@ -1212,7 +1228,10 @@ mod tests {
         assert_eq!(nodes[0]["kind"], "internet");
         assert_eq!(nodes[0]["vantage_id"], "internet");
         assert_eq!(nodes[0]["endpoint"], "https://light.example.test:2034");
-        assert_eq!(nodes[0]["network"], "10.168.0.0/24");
+        assert!(
+            nodes[0]["network"].is_null(),
+            "internet 灯塔即使历史行有脏值也不展示 network：{body}"
+        );
         assert!(
             nodes[0].get("ca_pem").is_none(),
             "管理面节点列表不带信任锚 PEM：{body}"
