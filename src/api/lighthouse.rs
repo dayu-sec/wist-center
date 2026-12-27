@@ -364,6 +364,49 @@ pub async fn pull_lighthouse_tasks(
     (StatusCode::OK, Json(json!({ "tasks": views }))).into_response()
 }
 
+/// 管理面灯塔节点视图：不返回 `ca_pem`（节点列表不展示信任锚，避免载荷过大）。
+fn admin_lighthouse_node_view(node: &LighthouseNode) -> Value {
+    json!({
+        "lighthouse_id": node.lighthouse_id,
+        "node_gateway_id": node.node_gateway_id,
+        "kind": node.kind.as_str(),
+        "vantage_id": node.vantage_id,
+        "tenant_id": node.tenant_id,
+        "endpoint": node.endpoint,
+        "registered_at": node.registered_at,
+        "updated_at": node.updated_at,
+    })
+}
+
+/// 已注册灯塔节点列表：`GET /api/v1/admin/lighthouse/nodes`。
+///
+/// 只读视图；管理面（节点态势 / 节点管理）按 `node_gateway_id` 关联到网关，
+/// 区分「网关 / 探灯」（`kind=internet`）与办公灯塔（`kind=internal`）。
+pub async fn admin_list_lighthouse_nodes(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    client: PeerConnectInfo,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = admin_auth::require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let nodes = match state.store.list_lighthouse_nodes().await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::LIGHTHOUSE_STORE_UNAVAILABLE,
+                "failed to list lighthouse nodes",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+    let views: Vec<Value> = nodes.iter().map(admin_lighthouse_node_view).collect();
+    Json(json!({ "nodes": views })).into_response()
+}
+
 /// `GET /api/v1/admin/lighthouse/tasks` 查询参数。
 #[derive(Debug, Deserialize)]
 pub struct AdminLighthouseTasksQuery {
@@ -1093,5 +1136,46 @@ mod tests {
         let (status, body) = send_admin(&state, "/api/v1/admin/lighthouse/tasks?limit=1").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["tasks"].as_array().expect("tasks").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_lists_registered_lighthouse_nodes_without_ca_pem() {
+        let state = test_state();
+        let now = DateTime::now();
+        state
+            .store
+            .upsert_lighthouse_node(&LighthouseNode {
+                lighthouse_id: "internet".to_string(),
+                node_gateway_id: "gw-light".to_string(),
+                kind: LighthouseKind::Internet,
+                vantage_id: "internet".to_string(),
+                tenant_id: None,
+                endpoint: "https://light.example.test:2034".to_string(),
+                ca_pem: Some(
+                    "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----".to_string(),
+                ),
+                registered_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .expect("node");
+
+        // 未带管理令牌 → 401。
+        let (status, body) = send(&state, "GET", "/api/v1/admin/lighthouse/nodes", "", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        let (status, body) = send_admin(&state, "/api/v1/admin/lighthouse/nodes").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let nodes = body["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 1, "{body}");
+        assert_eq!(nodes[0]["lighthouse_id"], "internet");
+        assert_eq!(nodes[0]["node_gateway_id"], "gw-light");
+        assert_eq!(nodes[0]["kind"], "internet");
+        assert_eq!(nodes[0]["vantage_id"], "internet");
+        assert_eq!(nodes[0]["endpoint"], "https://light.example.test:2034");
+        assert!(
+            nodes[0].get("ca_pem").is_none(),
+            "管理面节点列表不带信任锚 PEM：{body}"
+        );
     }
 }

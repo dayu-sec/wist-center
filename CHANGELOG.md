@@ -5,6 +5,19 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.62.0-alpha] - 2026-12-27
+
+### 新增
+
+- 管理面 `GET /api/v1/admin/lighthouse/nodes`：列出已注册灯塔节点
+  （`lighthouse_id` / `node_gateway_id` / `kind` / `endpoint` 等，不含 `ca_pem`），
+  供管理台按 `node_gateway_id` 关联网关区分「网关 / 探灯」。
+
+### 变更
+
+- 「证书下发」只支持中心 CA-G 根（`center-ca-g`）：不再接受 / 不再派发中心服务端 CA
+  （`center-ca-s`）计划；中心 TLS 信任锚仍随接入流程建立（改它走重新接入），不通过发布计划下发。
+
 ## [0.61.0-alpha] - 2026-12-27
 
 ### 新增

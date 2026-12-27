@@ -1625,6 +1625,13 @@ mod tests {
         r.spec = r#"{"targets":[{"component":"unknown-ca"}]}"#.to_string();
         let err = build_plan(&r).expect_err("unknown certificate kind must be rejected");
         assert!(format!("{err:?}").contains("unknown-ca"), "{err:?}");
+
+        // 中心服务端 CA（`center-ca-s`）不再支持下发（信任锚随接入建立，不走发布计划）。
+        let mut r = request(&["gw-001"], 1);
+        r.action = wist_control::ACTION_PUSH_CERTIFICATE.to_string();
+        r.spec = r#"{"targets":[{"component":"center-ca-s"}]}"#.to_string();
+        let err = build_plan(&r).expect_err("center-ca-s must be rejected");
+        assert!(format!("{err:?}").contains("center-ca-s"), "{err:?}");
     }
 
     /// `deadline_at` / `timeout_seconds` 可省（中心不物化执行单元）。

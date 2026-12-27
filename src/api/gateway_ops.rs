@@ -524,14 +524,16 @@ async fn upgrade_plan_for(
 /// （如 `wist-gateway-stack`，适用任意主机，仅当唯一时给）。
 /// 「证书下发」：按证书类型取中心当前**公开**证书 PEM 与 DER 的 SHA-256 指纹（小写 hex）。
 ///
-/// 不支持的类型 / 中心未配该 CA（如 `center-ca-s` 没配 `security.ca_cert_path`）→ `None`，
-/// 由 gwlinkd 报“中心未带证书载荷”（计划条目 `failed`，不会静默成功）。
+/// 不支持的类型 → `None`，由 gwlinkd 报“中心未带证书载荷”（计划条目 `failed`，
+/// 不会静默成功）。
+///
+/// 只支持 `center-ca-g`（中心 CA-G 根）；中心服务端 CA（`center-ca-s`）不通过发布
+/// 计划下发（信任锚随接入建立，见 `wist_control::CERTIFICATE_KINDS` 的说明）。
 fn resolve_certificate(state: &ApiState, kind: &str) -> Option<(String, String)> {
     let pem = match kind {
         wist_control::CERTIFICATE_KIND_CENTER_CA_G => {
             state.gateway_ca.ca_certificate_pem().to_string()
         }
-        wist_control::CERTIFICATE_KIND_CENTER_CA_S => state.config.ca_cert.clone()?,
         _ => return None,
     };
     let fingerprint = certificate_pem_fingerprint_sha256(&pem)?;
@@ -3217,6 +3219,7 @@ mod tests {
 
     /// 「证书下发」：`push-certificate` 不上发布制品 —— 按证书类型派发中心当前公开证书
     /// PEM（`certificate_pem`）+ 证书 DER 指纹（`to_version`）；不反查 release、不带地址/摘要。
+    /// 只支持 `center-ca-g`；CA-S 不通过发布计划下发。
     #[tokio::test]
     async fn certificate_push_plan_carries_center_ca_pem_and_fingerprint() {
         let state = provision_state("link-tok-cert-push");
@@ -3245,39 +3248,12 @@ mod tests {
         assert!(plan.artifacts.is_empty());
         assert_eq!(plan.activate, None);
 
-        // `center-ca-s` 取 `security.ca_cert`（中心服务端 CA / control-center.pem）。
-        let mut with_ca_s = provision_state("link-tok-cert-push-s");
-        let pem_s = ca_pem.clone();
-        with_ca_s.config.ca_cert = Some(pem_s.clone());
-        seed_rolling_plan(
-            &with_ca_s,
-            wist_control::ACTION_PUSH_CERTIFICATE,
-            r#"{"targets":[{"component":"center-ca-s"}]}"#,
-            "gw-cs",
-        )
-        .await;
-        let plan_s = super::upgrade_plan_for(&with_ca_s, "gw-cs", None)
-            .await
-            .expect("plan");
-        assert_eq!(plan_s.component.as_deref(), Some("center-ca-s"));
-        assert_eq!(plan_s.certificate_pem.as_deref(), Some(pem_s.as_str()));
-        assert_eq!(plan_s.to_version.as_deref(), Some(expected_fp.as_str()));
-
-        // 中心未配 `ca_cert`：派发带计划但无载荷/指纹，gwlinkd 会回执 failed（不会静默成功）。
-        let missing = provision_state("link-tok-cert-push-missing");
-        seed_rolling_plan(
-            &missing,
-            wist_control::ACTION_PUSH_CERTIFICATE,
-            r#"{"targets":[{"component":"center-ca-s"}]}"#,
-            "gw-cm",
-        )
-        .await;
-        let plan_m = super::upgrade_plan_for(&missing, "gw-cm", None)
-            .await
-            .expect("plan");
-        assert!(plan_m.has_plan);
-        assert!(plan_m.certificate_pem.is_none());
-        assert!(plan_m.to_version.is_none(), "未取到证书就没有指纹可派");
+        // 中心服务端 CA（`center-ca-s`）不再通过发布计划下发：即使旧库里有这类计划，
+        // 派发也不带证书载荷/指纹（不把 CA-S 写到网关）。
+        assert!(
+            super::resolve_certificate(&state, "center-ca-s").is_none(),
+            "CA-S 不进证书下发"
+        );
     }
 
     /// gwlinkd 自更新例外：① 升级计划也给它**带摘要**（自更新要校验自己覆盖的字节），

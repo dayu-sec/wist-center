@@ -612,6 +612,11 @@ pub fn router_for(state: ApiState) -> Router {
             "/api/v1/gateway/lighthouse/tasks",
             get(lighthouse::pull_lighthouse_tasks),
         )
+        // 管理面：已注册灯塔节点列表（节点态势按 node_gateway_id 关联区分网关 / 探灯）
+        .route(
+            "/api/v1/admin/lighthouse/nodes",
+            get(lighthouse::admin_list_lighthouse_nodes),
+        )
         // 管理面：中心签发给客户的探测授权列表（只读，不返回取件号）
         .route(
             "/api/v1/admin/lighthouse/tasks",

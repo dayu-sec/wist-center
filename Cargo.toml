@@ -3,7 +3,7 @@
 
 [package]
 name = "wist-center"
-version = "0.61.0" #@gxl:set(version)
+version = "0.62.0" #@gxl:set(version)
 edition = "2024"
 
 [dependencies]
@@ -20,8 +20,8 @@ async-trait = "0.1"
 aws-sdk-s3 = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "tls-none", "chrono"] }
-# 0.28：调查运行态/配额契约 + 采集逐目标结果并去旧兼容字段（D10）。
-wist-control = "0.28.2"
+# 0.29：证书下发类型闭集只留 center-ca-g（CA-S 不走发布计划）。
+wist-control = "0.29.0"
 # 调查题面注册表（单一真源）：开放面 `TOPIC_SPECS` / capabilities 平台矩阵从它派生。
 wist-contracts = "0.23"
 wist-error =  "0.2"
@@ -98,7 +98,7 @@ strip = true
 
 
 
-# 证书下发动作（`ACTION_PUSH_CERTIFICATE`）与 `certificate_pem` 已在 wist-control **0.28.2** 发布，
+# 证书下发动作（`ACTION_PUSH_CERTIFICATE`）与 `certificate_pem` 已在 wist-control **0.29.0** 发布，
 # patch 保持注释。
 #[patch.crates-io]
 # wist-control = { path = "../wist-control" }
