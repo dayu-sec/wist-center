@@ -5,6 +5,15 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.61.0-alpha] - 2026-12-27
+
+### 新增
+
+- 「证书下发」灰度计划：新增动作 `push-certificate`（`center-ca-g` 中心 CA-G 根 /
+  `center-ca-s` 中心服务端 CA）。建计划时不要求 `target_version`，派发时（`GET /api/v1/gateway/upgrade-plan`）
+  按证书类型取中心当前公开证书 PEM 写入 `GatewayUpgradePlan.certificate_pem`，并把证书 DER 指纹填入
+  `to_version`（供 gwlinkd 落盘前核对）；不反查 release、不带 `artifact_url` / `artifact_sha256`。
+
 ## [0.60.0-alpha] - 2026-12-27
 
 ### 新增

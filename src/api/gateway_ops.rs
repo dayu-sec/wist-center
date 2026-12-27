@@ -11,14 +11,17 @@ use axum::{
 #[cfg(test)]
 use axum::http::header;
 
+use ring::digest::{SHA256, digest};
+use x509_parser::prelude::FromDer;
+
 use wist_control::{
-    ACTION_PUSH_AGENT_PACKAGE, ACTION_PUSH_APPROVER_PACKAGE, ACTION_PUSH_KNOWLEDGE_PACKAGE,
-    AgentStatusAcceptedReturned, DateTime, DesiredBusinessIdentity, GatewayCredentialBundle,
-    GatewayCredentialVerificationResult, GatewayEnrollmentResult, GatewayInitialConfig,
-    GatewayInitializationStatus, GatewayInstanceLifecycleState, GatewayStatusAccepted,
-    GatewayUpgradePlan, GatewayUpgradeResultAccepted, QueryGatewayInitializationStatus,
-    RegisterGateway, RenewGatewayCredential, ReportAgentStatus, ReportGatewayStatus,
-    ReportGatewayUpgradeResult, VerifyGatewayCredential,
+    ACTION_PUSH_AGENT_PACKAGE, ACTION_PUSH_APPROVER_PACKAGE, ACTION_PUSH_CERTIFICATE,
+    ACTION_PUSH_KNOWLEDGE_PACKAGE, AgentStatusAcceptedReturned, DateTime, DesiredBusinessIdentity,
+    GatewayCredentialBundle, GatewayCredentialVerificationResult, GatewayEnrollmentResult,
+    GatewayInitialConfig, GatewayInitializationStatus, GatewayInstanceLifecycleState,
+    GatewayStatusAccepted, GatewayUpgradePlan, GatewayUpgradeResultAccepted,
+    QueryGatewayInitializationStatus, RegisterGateway, RenewGatewayCredential, ReportAgentStatus,
+    ReportGatewayStatus, ReportGatewayUpgradeResult, VerifyGatewayCredential,
 };
 
 use crate::infra::{
@@ -393,6 +396,7 @@ fn no_upgrade_plan(gateway_id: &str) -> GatewayUpgradePlan {
         artifact_sha256: None,
         artifacts: Vec::new(),
         activate: None,
+        certificate_pem: None,
     }
 }
 
@@ -419,14 +423,28 @@ async fn upgrade_plan_for(
     // 现模型的 `GatewayUpgradePlan` 只承载**单组件**目标；多组件计划这里取第一个
     // （要精确到组件，需把 `GatewayUpgradePlan` 扩成列表，届时同步发 `wist-control`）。
     let target = rollout::first_upgrade_target(&plan.spec);
+    let is_certificate = plan.action == ACTION_PUSH_CERTIFICATE;
+    // 「证书下发」：证书不是已发布制品 —— 按证书类型取中心当前**公开**证书并派生指纹
+    // （指纹当 `to_version`，gwlinkd 落盘前核对）；不反查 release、不带制品地址/摘要。
+    let certificate = if is_certificate {
+        target
+            .as_ref()
+            .and_then(|(component, _)| resolve_certificate(state, component))
+    } else {
+        None
+    };
     // 地址与摘要都取自**同一条**已发布的 release 记录（不新增存储；release 记录是唯一真源）。
     // 多平台组件（galaxy-ops / galaxy-flow 一次发三平台）还要按**网关声明的平台**挑，否则会把
     // Linux 制品派给 macOS 主机，网关侧架构护栏拒装、升级直接失败。
-    let resolved = match &target {
-        Some((component, version)) => {
-            resolve_release_artifact(state, component, version, platform).await
+    let resolved = if is_certificate {
+        None
+    } else {
+        match &target {
+            Some((component, version)) => {
+                resolve_release_artifact(state, component, version, platform).await
+            }
+            None => None,
         }
-        None => None,
     };
     let artifact_url = resolved.as_ref().map(|record| record.artifact_url.clone());
     // 摘要：只要发布记录里有，就**一律**带给网关 —— 校验方都是用得上就用：
@@ -459,6 +477,15 @@ async fn upgrade_plan_for(
     // 「知识库包下发」：`activate` 从 spec 解（缺省 false）—— 录入与生效是两件事（设计 I2）。
     let activate = (plan.action == ACTION_PUSH_KNOWLEDGE_PACKAGE)
         .then(|| rollout::knowledge_activate(&plan.spec));
+    // 「证书下发」：没有发布版本 —— `to_version` 就是中心当前证书的指纹（审计 + 落盘核对）。
+    let to_version = if is_certificate {
+        certificate
+            .as_ref()
+            .map(|(_, fingerprint)| fingerprint.clone())
+    } else {
+        target.as_ref().map(|(_, version)| version.clone())
+    };
+    let certificate_pem = certificate.map(|(pem, _)| pem);
     // 网关已取走这份计划：把本阶段条目标 `dispatched`（幂等；失败只记日志，不影响下发）。
     if let Err(err) = rollout::mark_gateway_entry_dispatched(state, &plan.plan_id, gateway_id).await
     {
@@ -473,11 +500,12 @@ async fn upgrade_plan_for(
         plan_id: Some(plan.plan_id),
         action: Some(plan.action),
         component: target.as_ref().map(|(component, _)| component.clone()),
-        to_version: target.map(|(_, version)| version),
+        to_version,
         artifact_url,
         artifact_sha256,
         artifacts,
         activate,
+        certificate_pem,
     })
 }
 
@@ -494,6 +522,35 @@ async fn upgrade_plan_for(
 /// （错平台二进制覆盖上去不会报错，只会让工具静默报废）。挑法优先级：
 /// 完整 target-triple 精确命中 ＞ 同平台家族（忽略 gnu/musl 等 abi）＞ 无平台概念的包
 /// （如 `wist-gateway-stack`，适用任意主机，仅当唯一时给）。
+/// 「证书下发」：按证书类型取中心当前**公开**证书 PEM 与 DER 的 SHA-256 指纹（小写 hex）。
+///
+/// 不支持的类型 / 中心未配该 CA（如 `center-ca-s` 没配 `security.ca_cert_path`）→ `None`，
+/// 由 gwlinkd 报“中心未带证书载荷”（计划条目 `failed`，不会静默成功）。
+fn resolve_certificate(state: &ApiState, kind: &str) -> Option<(String, String)> {
+    let pem = match kind {
+        wist_control::CERTIFICATE_KIND_CENTER_CA_G => {
+            state.gateway_ca.ca_certificate_pem().to_string()
+        }
+        wist_control::CERTIFICATE_KIND_CENTER_CA_S => state.config.ca_cert.clone()?,
+        _ => return None,
+    };
+    let fingerprint = certificate_pem_fingerprint_sha256(&pem)?;
+    Some((pem, fingerprint))
+}
+
+/// 证书 PEM 第一张证书的 DER SHA-256 指纹（与 gwlinkd 落盘前核对的口径一致）。
+fn certificate_pem_fingerprint_sha256(pem: &str) -> Option<String> {
+    let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
+    x509_parser::prelude::X509Certificate::from_der(&parsed.contents).ok()?;
+    Some(
+        digest(&SHA256, &parsed.contents)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 /// 该 release 记录此刻**可否派发**：`expired`（已下架）的不再派发 —— 新升级 / 新包下发都不该拿过期制品；
 /// 其余状态（`published`，或历史缺省）视为可派发（对老数据保守：只跳过**显式** `expired`）。
 fn is_dispatchable(record: &ReleaseRecord) -> bool {
@@ -3156,6 +3213,71 @@ mod tests {
             "弱口令字典是单制品：不按平台挑，也不带多平台清单"
         );
         assert_eq!(plan.activate, None);
+    }
+
+    /// 「证书下发」：`push-certificate` 不上发布制品 —— 按证书类型派发中心当前公开证书
+    /// PEM（`certificate_pem`）+ 证书 DER 指纹（`to_version`）；不反查 release、不带地址/摘要。
+    #[tokio::test]
+    async fn certificate_push_plan_carries_center_ca_pem_and_fingerprint() {
+        let state = provision_state("link-tok-cert-push");
+        let ca_pem = state.gateway_ca.ca_certificate_pem().to_string();
+        let expected_fp = super::certificate_pem_fingerprint_sha256(&ca_pem).expect("fingerprint");
+        seed_rolling_plan(
+            &state,
+            wist_control::ACTION_PUSH_CERTIFICATE,
+            r#"{"targets":[{"component":"center-ca-g"}]}"#,
+            "gw-c",
+        )
+        .await;
+
+        let plan = super::upgrade_plan_for(&state, "gw-c", None)
+            .await
+            .expect("plan");
+        assert_eq!(
+            plan.action.as_deref(),
+            Some(wist_control::ACTION_PUSH_CERTIFICATE)
+        );
+        assert_eq!(plan.component.as_deref(), Some("center-ca-g"));
+        assert_eq!(plan.to_version.as_deref(), Some(expected_fp.as_str()));
+        assert_eq!(plan.certificate_pem.as_deref(), Some(ca_pem.as_str()));
+        assert!(plan.artifact_url.is_none(), "证书不走制品地址");
+        assert!(plan.artifact_sha256.is_none(), "证书指纹走 to_version");
+        assert!(plan.artifacts.is_empty());
+        assert_eq!(plan.activate, None);
+
+        // `center-ca-s` 取 `security.ca_cert`（中心服务端 CA / control-center.pem）。
+        let mut with_ca_s = provision_state("link-tok-cert-push-s");
+        let pem_s = ca_pem.clone();
+        with_ca_s.config.ca_cert = Some(pem_s.clone());
+        seed_rolling_plan(
+            &with_ca_s,
+            wist_control::ACTION_PUSH_CERTIFICATE,
+            r#"{"targets":[{"component":"center-ca-s"}]}"#,
+            "gw-cs",
+        )
+        .await;
+        let plan_s = super::upgrade_plan_for(&with_ca_s, "gw-cs", None)
+            .await
+            .expect("plan");
+        assert_eq!(plan_s.component.as_deref(), Some("center-ca-s"));
+        assert_eq!(plan_s.certificate_pem.as_deref(), Some(pem_s.as_str()));
+        assert_eq!(plan_s.to_version.as_deref(), Some(expected_fp.as_str()));
+
+        // 中心未配 `ca_cert`：派发带计划但无载荷/指纹，gwlinkd 会回执 failed（不会静默成功）。
+        let missing = provision_state("link-tok-cert-push-missing");
+        seed_rolling_plan(
+            &missing,
+            wist_control::ACTION_PUSH_CERTIFICATE,
+            r#"{"targets":[{"component":"center-ca-s"}]}"#,
+            "gw-cm",
+        )
+        .await;
+        let plan_m = super::upgrade_plan_for(&missing, "gw-cm", None)
+            .await
+            .expect("plan");
+        assert!(plan_m.has_plan);
+        assert!(plan_m.certificate_pem.is_none());
+        assert!(plan_m.to_version.is_none(), "未取到证书就没有指纹可派");
     }
 
     /// gwlinkd 自更新例外：① 升级计划也给它**带摘要**（自更新要校验自己覆盖的字节），

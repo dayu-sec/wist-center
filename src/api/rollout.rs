@@ -398,6 +398,7 @@ fn validate_target_spec(action: &str, spec: &str) -> Result<(), ApiError> {
             | wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE
             | wist_control::ACTION_PUSH_APPROVER_PACKAGE
             | wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY
+            | wist_control::ACTION_PUSH_CERTIFICATE
             | ACTION_WPARSE_RELEASE
     ) {
         return Ok(());
@@ -418,6 +419,20 @@ fn validate_target_spec(action: &str, spec: &str) -> Result<(), ApiError> {
                 codes::INVALID_SPEC,
                 "spec.targets[].component must not be empty",
             ));
+        }
+        if action == wist_control::ACTION_PUSH_CERTIFICATE {
+            // 证书不是发布制品，没有“发布版本”：目标版本由中心派发时按当前证书指纹填。
+            // 但证书类型必须是闭集之一（否则派发时取不到证书、计划永远发不出去）。
+            if !wist_control::CERTIFICATE_KINDS.contains(&component) {
+                return Err(ApiError::bad_request(
+                    codes::INVALID_SPEC,
+                    format!(
+                        "spec.targets[].component must be one of {:?} for {action} (got `{component}`)",
+                        wist_control::CERTIFICATE_KINDS
+                    ),
+                ));
+            }
+            continue;
         }
         if target.target_version.trim().is_empty() {
             return Err(ApiError::bad_request(
@@ -1595,6 +1610,23 @@ mod tests {
         assert!(message.contains("wist-weak-passwords"), "{message}");
     }
 
+    /// 证书下发没有「发布版本」：`target_version` 可省（中心派发时按证书指纹填）；
+    /// 但证书类型必须是闭集之一。
+    #[test]
+    fn push_certificate_plan_allows_versionless_target_and_validates_kind() {
+        let mut r = request(&["gw-001"], 1);
+        r.action = wist_control::ACTION_PUSH_CERTIFICATE.to_string();
+        r.spec = r#"{"targets":[{"component":"center-ca-g"}]}"#.to_string();
+        let plan = build_plan(&r).expect("证书下发不需要 target_version");
+        assert_eq!(plan.action, wist_control::ACTION_PUSH_CERTIFICATE);
+
+        let mut r = request(&["gw-001"], 1);
+        r.action = wist_control::ACTION_PUSH_CERTIFICATE.to_string();
+        r.spec = r#"{"targets":[{"component":"unknown-ca"}]}"#.to_string();
+        let err = build_plan(&r).expect_err("unknown certificate kind must be rejected");
+        assert!(format!("{err:?}").contains("unknown-ca"), "{err:?}");
+    }
+
     /// `deadline_at` / `timeout_seconds` 可省（中心不物化执行单元）。
     #[test]
     fn build_plan_allows_omitted_pacing_fields() {
@@ -1644,6 +1676,7 @@ mod tests {
             wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE,
             wist_control::ACTION_PUSH_APPROVER_PACKAGE,
             wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY,
+            wist_control::ACTION_PUSH_CERTIFICATE,
         ] {
             assert!(gateway_executes(action), "{action} 应由网关执行");
         }
