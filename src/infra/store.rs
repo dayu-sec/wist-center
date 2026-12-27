@@ -5198,6 +5198,7 @@ mod tests {
             tenant_id: Some("tenant-a".to_string()),
             endpoint: "https://light.example:19500".to_string(),
             ca_pem: None,
+            network: Some("10.168.0.0/24".to_string()),
             registered_at: now.clone(),
             updated_at: now,
         };
@@ -5206,16 +5207,19 @@ mod tests {
             .await
             .expect("upsert node");
         assert_eq!(stored.endpoint, "https://light.example:19500");
+        assert_eq!(stored.network.as_deref(), Some("10.168.0.0/24"));
         let registered_at = stored.registered_at.clone();
 
         let mut second = first;
         second.endpoint = "https://new.example:19500".to_string();
+        second.network = Some("10.169.0.0/16".to_string());
         second.updated_at = DateTime::now();
         let stored = store
             .upsert_lighthouse_node(&second)
             .await
             .expect("update node");
         assert_eq!(stored.endpoint, "https://new.example:19500");
+        assert_eq!(stored.network.as_deref(), Some("10.169.0.0/16"));
         assert_eq!(stored.registered_at, registered_at, "注册时间不被更新覆盖");
 
         let nodes = store.list_lighthouse_nodes().await.expect("list nodes");
@@ -5228,6 +5232,16 @@ mod tests {
                 .expect("exists")
                 .vantage_id,
             "internal-gw-1"
+        );
+        assert_eq!(
+            store
+                .get_lighthouse_node("internal-gw-1")
+                .await
+                .expect("get node")
+                .expect("exists")
+                .network
+                .as_deref(),
+            Some("10.169.0.0/16")
         );
         let _ = fs::remove_file(path);
     }

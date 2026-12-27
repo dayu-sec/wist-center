@@ -53,6 +53,9 @@ pub struct LighthouseNode {
     /// agentd 验证灯塔服务器证书的信任锚（PEM，可选）。
     #[serde(default)]
     pub ca_pem: Option<String>,
+    /// 灯塔侧所在网段 CIDR（可选；注册时上报，下发给 agentd 用于报告表述）。
+    #[serde(default)]
+    pub network: Option<String>,
     pub registered_at: DateTime,
     pub updated_at: DateTime,
 }
@@ -103,6 +106,37 @@ pub fn validate_lighthouse_identifier(label: &str, value: &str) -> Result<(), St
         return Err(format!(
             "{label} contains unsupported characters: {value:?}"
         ));
+    }
+    Ok(())
+}
+
+/// 校验灯塔侧网段 CIDR：非空、无空白、<=128 字节、`addr/prefix` 合法。
+pub fn validate_lighthouse_network(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("network must not be empty".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("network is too long (max 128 bytes)".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("network must not contain whitespace".to_string());
+    }
+    let Some((addr, prefix)) = trimmed.split_once('/') else {
+        return Err("network must be a CIDR like 10.0.0.0/24".to_string());
+    };
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+        return Err(format!("network has invalid address {addr:?}"));
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return Err(format!("network has invalid prefix {prefix:?}"));
+    };
+    let max = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    if prefix > max {
+        return Err(format!("network prefix must be 0..={max}, got {prefix}"));
     }
     Ok(())
 }
@@ -217,6 +251,23 @@ mod tests {
     }
 
     #[test]
+    fn network_cidr_validation_accepts_v4_v6_and_rejects_bad_input() {
+        assert!(validate_lighthouse_network("10.168.0.0/24").is_ok());
+        assert!(validate_lighthouse_network("2001:db8::/32").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "not-cidr",
+            "10.0.0.0/33",
+            "10.0.0.0",
+            "10.0.0.0/a",
+            "10.1.0.0/24 x",
+        ] {
+            assert!(validate_lighthouse_network(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn identifiers_are_strict_but_allow_internal_vantage_shapes() {
         assert!(validate_lighthouse_identifier("lighthouse_id", "internet").is_ok());
         assert!(validate_lighthouse_identifier("lighthouse_id", "internal-gw-001").is_ok());
@@ -234,6 +285,35 @@ mod tests {
         assert!(validate_lighthouse_endpoint("light.example.com", false).is_err());
         assert!(validate_lighthouse_endpoint("https://light example.com", false).is_err());
         assert!(validate_lighthouse_endpoint("", false).is_err());
+    }
+
+    #[test]
+    fn lighthouse_node_deserializes_legacy_json_without_network() {
+        let now = DateTime::now();
+        let node = LighthouseNode {
+            lighthouse_id: "internal-gw-1".to_string(),
+            node_gateway_id: "gw-1".to_string(),
+            kind: LighthouseKind::Internal,
+            vantage_id: "internal-gw-1".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            endpoint: "https://internal.example:19600".to_string(),
+            ca_pem: None,
+            network: Some("10.168.0.0/24".to_string()),
+            registered_at: now.clone(),
+            updated_at: now,
+        };
+        let mut value = serde_json::to_value(&node).expect("encode node");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("network")
+            .expect("network field");
+        let parsed: LighthouseNode = serde_json::from_value(value).expect("legacy node decodes");
+        assert!(
+            parsed.network.is_none(),
+            "旧存档/旧序列化不带 network 时必须兼容为 None"
+        );
+        assert_eq!(parsed.endpoint, node.endpoint);
     }
 
     #[test]

@@ -2211,8 +2211,8 @@ impl Store for PgStore {
     ) -> Result<LighthouseNode, StoreError> {
         sqlx::query(
             "INSERT INTO lighthouse_nodes \
-                (lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, registered_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                (lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, network, registered_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (lighthouse_id) DO UPDATE SET \
                 node_gateway_id = EXCLUDED.node_gateway_id, \
                 kind = EXCLUDED.kind, \
@@ -2220,6 +2220,7 @@ impl Store for PgStore {
                 tenant_id = EXCLUDED.tenant_id, \
                 endpoint = EXCLUDED.endpoint, \
                 ca_pem = EXCLUDED.ca_pem, \
+                network = EXCLUDED.network, \
                 updated_at = EXCLUDED.updated_at",
         )
         .bind(&node.lighthouse_id)
@@ -2229,6 +2230,7 @@ impl Store for PgStore {
         .bind(node.tenant_id.as_deref())
         .bind(&node.endpoint)
         .bind(node.ca_pem.as_deref())
+        .bind(node.network.as_deref())
         .bind(node.registered_at.to_chrono())
         .bind(node.updated_at.to_chrono())
         .execute(&self.pool)
@@ -2249,7 +2251,7 @@ impl Store for PgStore {
         lighthouse_id: &str,
     ) -> Result<Option<LighthouseNode>, StoreError> {
         let row = sqlx::query(
-            "SELECT lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, \
+            "SELECT lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, network, \
                     registered_at, updated_at \
              FROM lighthouse_nodes WHERE lighthouse_id = $1",
         )
@@ -2265,7 +2267,7 @@ impl Store for PgStore {
 
     async fn list_lighthouse_nodes(&self) -> Result<Vec<LighthouseNode>, StoreError> {
         let rows = sqlx::query(
-            "SELECT lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, \
+            "SELECT lighthouse_id, node_gateway_id, kind, vantage_id, tenant_id, endpoint, ca_pem, network, \
                     registered_at, updated_at \
              FROM lighthouse_nodes ORDER BY lighthouse_id",
         )
@@ -2435,6 +2437,7 @@ fn lighthouse_node_from_row(row: &sqlx::postgres::PgRow) -> Result<LighthouseNod
         tenant_id: row.get("tenant_id"),
         endpoint: row.get("endpoint"),
         ca_pem: row.get("ca_pem"),
+        network: row.get("network"),
         registered_at: DateTime::from_rfc3339(&registered_at.to_rfc3339())
             .unwrap_or_else(DateTime::now),
         updated_at: DateTime::from_rfc3339(&updated_at.to_rfc3339()).unwrap_or_else(DateTime::now),
@@ -2527,6 +2530,10 @@ mod tests {
     fn schema_carries_lighthouse_tables_and_unknown_kind_is_rejected() {
         let schema = include_str!("../../docker/initdb/01_schema.sql");
         assert!(schema.contains("CREATE TABLE IF NOT EXISTS lighthouse_nodes"));
+        assert!(
+            schema.contains("ALTER TABLE lighthouse_nodes ADD COLUMN IF NOT EXISTS network TEXT"),
+            "启动幂等加列必须随 schema 编译进来（既有库升级不丢 network）"
+        );
         assert!(schema.contains("CREATE TABLE IF NOT EXISTS lighthouse_tasks"));
         assert!(schema.contains("idx_lighthouse_tasks_pending"));
         assert_eq!(

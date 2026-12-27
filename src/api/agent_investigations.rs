@@ -294,6 +294,9 @@ pub async fn admin_launch_agent_investigation(
                 if let Some(ca_pem) = permit.node.ca_pem.as_ref() {
                     item["ca_pem"] = Value::String(ca_pem.clone());
                 }
+                if let Some(network) = permit.node.network.as_ref() {
+                    item["network"] = Value::String(network.clone());
+                }
                 item
             })
             .collect();
@@ -538,13 +541,17 @@ async fn resolve_light_probe(
     let lighthouses_view: Vec<Value> = permits
         .iter()
         .map(|permit| {
-            json!({
+            let mut item = json!({
                 "lighthouse_id": permit.node.lighthouse_id,
                 "vantage_id": permit.node.vantage_id,
                 "kind": permit.node.kind.as_str(),
                 "probe_id": permit.probe_id,
                 "endpoint": permit.node.endpoint,
-            })
+            });
+            if let Some(network) = permit.node.network.as_ref() {
+                item["network"] = Value::String(network.clone());
+            }
+            item
         })
         .collect();
     let view = json!({
@@ -1160,6 +1167,7 @@ mod tests {
             tenant_id: tenant_id.map(str::to_string),
             endpoint: format!("https://{lighthouse_id}.example.test"),
             ca_pem: None,
+            network: (kind == LighthouseKind::Internal).then(|| "10.168.0.0/24".to_string()),
             registered_at: now.clone(),
             updated_at: now,
         }
@@ -1285,6 +1293,11 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["internal-gw-001", "internet"]);
         assert!(lighthouses.iter().all(|item| item["probe_id"].is_string()));
+        assert_eq!(lighthouses[0]["network"], "10.168.0.0/24");
+        assert!(
+            lighthouses[1].get("network").is_none(),
+            "未上报网段的灯塔不伪造 network：{lighthouses:?}"
+        );
     }
 
     /// 运行态总开关：关闭后不再向灯塔队列入队许可（切换热生效）。

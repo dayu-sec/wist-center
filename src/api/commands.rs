@@ -23,6 +23,7 @@ use wist_control::types::DateTime;
 use crate::infra::{
     COMMAND_STATE_CANCELLED, COMMAND_STATE_VALIDATED, CommandRecord, TARGET_STATE_FAILED,
     TARGET_STATE_QUEUED, TargetCommandRecord, aggregate_state, new_secret_token,
+    validate_lighthouse_network,
 };
 
 use super::{
@@ -345,6 +346,16 @@ fn normalize_lighthouse_entry(value: &Value) -> Result<Value, String> {
             normalized["ca_pem"] = Value::String(ca_pem.clone());
         }
         Some(_) => return Err("lighthouses[].ca_pem must be a string".to_string()),
+    }
+    match object.get("network") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(network)) => {
+            let network = network.trim();
+            validate_lighthouse_network(network)
+                .map_err(|message| format!("lighthouses[].network invalid: {message}"))?;
+            normalized["network"] = Value::String(network.to_string());
+        }
+        Some(_) => return Err("lighthouses[].network must be a string".to_string()),
     }
     Ok(normalized)
 }
@@ -2215,6 +2226,7 @@ mod investigate_tests {
                 "kind": "internal",
                 "endpoint": "https://internal.example",
                 "probe_id": "prb_1",
+                "network": "10.168.0.0/24",
                 "ca_pem": "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n",
                 "extra": "drop-me"
             }],
@@ -2229,6 +2241,7 @@ mod investigate_tests {
         assert_eq!(lighthouses.len(), 1);
         assert_eq!(lighthouses[0]["probe_id"], "prb_1");
         assert_eq!(lighthouses[0]["endpoint"], "https://internal.example");
+        assert_eq!(lighthouses[0]["network"], "10.168.0.0/24");
         assert!(lighthouses[0].get("extra").is_none(), "不能夹带契约外字段");
     }
 
@@ -2259,6 +2272,16 @@ mod investigate_tests {
                 "lighthouses": [{
                     "lighthouse_id": "x", "vantage_id": "x", "kind": "weird",
                     "endpoint": "https://x", "probe_id": "p"
+                }]
+            }),
+            // network 不是合法 CIDR
+            json!({
+                "agent_id": "a",
+                "topic": "exposure",
+                "probe_token": "t",
+                "lighthouses": [{
+                    "lighthouse_id": "x", "vantage_id": "x", "kind": "internal",
+                    "endpoint": "https://x", "probe_id": "p", "network": "bad"
                 }]
             }),
             // lighthouses 空数组

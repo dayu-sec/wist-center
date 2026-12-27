@@ -342,9 +342,11 @@ CREATE TABLE IF NOT EXISTS lighthouse_nodes (
   tenant_id TEXT,
   endpoint TEXT NOT NULL,
   ca_pem TEXT,
+  network TEXT,
   registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE lighthouse_nodes ADD COLUMN IF NOT EXISTS network TEXT;
 CREATE INDEX IF NOT EXISTS idx_lighthouse_nodes_kind
   ON lighthouse_nodes (kind, tenant_id);
 

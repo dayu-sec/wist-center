@@ -21,7 +21,7 @@ use wist_control::types::DateTime;
 use crate::infra::{
     LighthouseKind, LighthouseNode, LighthouseTask, LighthouseTaskFilter, VerifiedGatewayIdentity,
     default_lighthouse_id, default_vantage_id, validate_lighthouse_endpoint,
-    validate_lighthouse_identifier,
+    validate_lighthouse_identifier, validate_lighthouse_network,
 };
 
 use super::{
@@ -48,6 +48,9 @@ pub struct RegisterLighthouseNodeRequest {
     /// agentd 验证灯塔服务器证书的信任锚（PEM，可选）。
     #[serde(default)]
     pub ca_pem: Option<String>,
+    /// 灯塔侧所在网段 CIDR（可选，如 `10.168.0.0/24`）。
+    #[serde(default)]
+    pub network: Option<String>,
 }
 
 /// `GET /api/v1/gateway/lighthouse/tasks` 查询参数。
@@ -117,6 +120,12 @@ pub async fn register_lighthouse_node(
     let vantage_id = normalize_optional(input.vantage_id)
         .unwrap_or_else(|| default_vantage_id(kind, &identity.gateway_id));
     if let Err(message) = validate_lighthouse_identifier("vantage_id", &vantage_id) {
+        return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
+    }
+    let network = normalize_optional(input.network);
+    if let Some(network) = network.as_deref()
+        && let Err(message) = validate_lighthouse_network(network)
+    {
         return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
     }
     let endpoint = input.endpoint.trim().to_string();
@@ -202,6 +211,7 @@ pub async fn register_lighthouse_node(
         tenant_id,
         endpoint,
         ca_pem: normalize_optional(input.ca_pem),
+        network,
         registered_at: existing
             .map(|existing| existing.registered_at)
             .unwrap_or_else(|| now.clone()),
@@ -210,12 +220,13 @@ pub async fn register_lighthouse_node(
     match state.store.upsert_lighthouse_node(&node).await {
         Ok(stored) => {
             log::info!(
-                "event=LighthouseNodeRegistered lighthouse_id={} gateway_id={} kind={} vantage_id={} endpoint={}",
+                "event=LighthouseNodeRegistered lighthouse_id={} gateway_id={} kind={} vantage_id={} endpoint={} network={}",
                 stored.lighthouse_id,
                 stored.node_gateway_id,
                 stored.kind.as_str(),
                 stored.vantage_id,
-                stored.endpoint
+                stored.endpoint,
+                stored.network.as_deref().unwrap_or("-")
             );
             (StatusCode::OK, Json(stored)).into_response()
         }
@@ -373,6 +384,7 @@ fn admin_lighthouse_node_view(node: &LighthouseNode) -> Value {
         "vantage_id": node.vantage_id,
         "tenant_id": node.tenant_id,
         "endpoint": node.endpoint,
+        "network": node.network,
         "registered_at": node.registered_at,
         "updated_at": node.updated_at,
     })
@@ -785,7 +797,12 @@ mod tests {
             &state,
             "POST",
             "/api/v1/gateway/lighthouse/nodes",
-            &json!({"kind": "internal", "endpoint": "https://internal.example"}).to_string(),
+            &json!({
+                "kind": "internal",
+                "endpoint": "https://internal.example",
+                "network": "10.168.0.0/24"
+            })
+            .to_string(),
             Some(identity_for("gw-001")),
         )
         .await;
@@ -794,6 +811,23 @@ mod tests {
         assert_eq!(body["vantage_id"], "internal-gw-001");
         assert_eq!(body["kind"], "internal");
         assert_eq!(body["tenant_id"], "tenant-a");
+        assert_eq!(body["network"], "10.168.0.0/24");
+
+        // network 可选，但给了就必须是合法 CIDR。
+        let (status, body) = send(
+            &state,
+            "POST",
+            "/api/v1/gateway/lighthouse/nodes",
+            &json!({
+                "kind": "internal",
+                "endpoint": "https://internal.example",
+                "network": "not-a-cidr"
+            })
+            .to_string(),
+            Some(identity_for("gw-001")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
         // 已被 gw-001 注册的灯塔 id 不能被 gw-002 接管。
         let (status, body) = send(
@@ -875,6 +909,7 @@ mod tests {
                 tenant_id: Some("tenant-a".to_string()),
                 endpoint: "https://internal.example".to_string(),
                 ca_pem: None,
+                network: None,
                 registered_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -957,6 +992,7 @@ mod tests {
                 tenant_id: None,
                 endpoint: "https://light.example".to_string(),
                 ca_pem: None,
+                network: None,
                 registered_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -970,6 +1006,7 @@ mod tests {
             tenant_id: Some("tenant-a".to_string()),
             endpoint: "https://internal.example".to_string(),
             ca_pem: None,
+            network: None,
             registered_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -1063,6 +1100,7 @@ mod tests {
                 tenant_id: Some("tenant-a".to_string()),
                 endpoint: "https://internal.example".to_string(),
                 ca_pem: None,
+                network: None,
                 registered_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -1154,6 +1192,7 @@ mod tests {
                 ca_pem: Some(
                     "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----".to_string(),
                 ),
+                network: Some("10.168.0.0/24".to_string()),
                 registered_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -1173,6 +1212,7 @@ mod tests {
         assert_eq!(nodes[0]["kind"], "internet");
         assert_eq!(nodes[0]["vantage_id"], "internet");
         assert_eq!(nodes[0]["endpoint"], "https://light.example.test:2034");
+        assert_eq!(nodes[0]["network"], "10.168.0.0/24");
         assert!(
             nodes[0].get("ca_pem").is_none(),
             "管理面节点列表不带信任锚 PEM：{body}"
