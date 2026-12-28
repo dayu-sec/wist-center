@@ -5,6 +5,14 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.68.0-alpha] - 2026-12-28
+
+### 新增
+
+- 新增 `GET /api/v1/gateway/lighthouse/external-addresses?lighthouse_id=<id>`：灯塔节点周期同步客户外部地址
+  清单与扫描策略。`kind=internet` 返回所有有外部地址快照的客户（按 `[light]` 策略去重/截断），
+  `kind=internal` 返回空清单；复用灯塔节点 mTLS 认证与节点归属校验，并补全 OpenAPI 说明。
+
 ## [0.67.0-alpha] - 2026-12-28
 
 ### 新增
