@@ -5,6 +5,36 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.67.0-alpha] - 2026-12-28
+
+### 新增
+
+- 管理面新增 `GET /api/v1/admin/customers`：客户列表 + 每个客户的外部地址（来源合并网关-客户绑定与
+  `atlas-snapshots/` 租户目录，返回解析后的地址、`received_at` / `observed_at`、warnings / errors）。
+- 灯塔许可（`GET /api/v1/gateway/lighthouse/tasks`）对 `kind=internet` 灯塔携带客户外部地址
+  `external_addresses` 与策略 `external_target_policy`（仅在有有效外部地址快照时下发；
+  办公灯塔不写、无快照时两个字段都省略，旧 light 的 `deny_unknown_fields` 不受影响）。
+  下发前按 `[light]` 策略去重合并并截断（地址数 / 每地址端口提示数）。
+- 管理面灯塔任务视图新增 `external_addresses_count` / `external_addresses_truncated`（不含地址内容）。
+- `lighthouse_tasks` 新增持久化列 `external_addresses` / `external_target_policy` /
+  `external_addresses_truncated`（启动幂等 `ALTER TABLE`，旧任务默认空）。
+
+## [0.66.0-alpha] - 2026-12-28
+
+### 新增
+
+- 管理面新增 `GET /api/v1/admin/external-addresses?tenant=<cust_id>`：读取并解析 Atlas 推来的客户外部
+  地址快照（`wist.external_addresses/v1`），返回 `received_at` / `observed_at` / `addresses` /
+  `warnings` / `errors`；快照缺失、坏 JSON、schema 不符降级为空列表 + 提示，不 500。
+- `[light]` 新增外部扫描策略配置口：`external_scan_ttl_seconds`（3600）、`external_max_addresses`
+  （16）、`external_max_ports_per_address`（64）、`external_max_targets`（256）、
+  `external_port_scan_enabled`（true），带夹紧与默认值测试。
+
+### 变更
+
+- `wist-contracts` 依赖 0.23 → 0.26（新增客户外部地址快照 / 外部目标策略类型）；
+  调查题面清单随之包含 `weak-passwords`。
+
 ## [0.65.0-alpha] - 2026-12-28
 
 ### 修复
