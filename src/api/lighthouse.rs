@@ -475,6 +475,8 @@ fn admin_task_view(
         "pulled_at": task.pulled_at,
         "lighthouse_endpoint": node.map(|node| node.endpoint.clone()),
         "node_gateway_id": node.map(|node| node.node_gateway_id.clone()),
+        "external_addresses_count": task.external_addresses.len(),
+        "external_addresses_truncated": task.external_addresses_truncated,
     })
 }
 
@@ -545,7 +547,7 @@ fn task_view(task: LighthouseTask, max_targets: usize) -> Value {
         .iter()
         .map(|port| json!({ "proto": "tcp", "family": "v4", "port": port }))
         .collect();
-    json!({
+    let mut view = json!({
         "probe_id": task.probe_id,
         "lighthouse_id": task.lighthouse_id,
         "vantage_id": task.vantage_id,
@@ -561,7 +563,16 @@ fn task_view(task: LighthouseTask, max_targets: usize) -> Value {
         "probe_token": task.probe_token,
         "created_at": task.created_at,
         "expires_at": task.expires_at,
-    })
+    });
+    // 无外部地址（或非 internet 灯塔）时两个字段都不出现：旧 light 的
+    // `PulledTask(deny_unknown_fields)` 不受影响。
+    if !task.external_addresses.is_empty() {
+        view["external_addresses"] = json!(task.external_addresses);
+        if let Some(policy) = task.external_target_policy.as_ref() {
+            view["external_target_policy"] = json!(policy);
+        }
+    }
+    view
 }
 
 #[cfg(test)]
@@ -652,6 +663,11 @@ mod tests {
                     task_ttl_seconds: 300,
                     max_targets: 256,
                     allow_insecure_http: false,
+                    external_scan_ttl_seconds: 3600,
+                    external_max_addresses: 16,
+                    external_max_ports_per_address: 64,
+                    external_max_targets: 256,
+                    external_port_scan_enabled: true,
                 }),
                 listen_addr: "127.0.0.1:3100".to_string(),
                 admin_addr: None,
@@ -949,6 +965,9 @@ mod tests {
             created_at: now.clone(),
             expires_at,
             pulled_at: None,
+            external_addresses: Vec::new(),
+            external_target_policy: None,
+            external_addresses_truncated: false,
         };
         state
             .store
@@ -1066,6 +1085,9 @@ mod tests {
             created_at: now.clone(),
             expires_at: expires.clone(),
             pulled_at: None,
+            external_addresses: Vec::new(),
+            external_target_policy: None,
+            external_addresses_truncated: false,
         };
         state
             .store
@@ -1143,6 +1165,9 @@ mod tests {
             created_at: now.clone(),
             expires_at,
             pulled_at,
+            external_addresses: Vec::new(),
+            external_target_policy: None,
+            external_addresses_truncated: false,
         };
         state
             .store
@@ -1236,5 +1261,119 @@ mod tests {
             nodes[0].get("ca_pem").is_none(),
             "管理面节点列表不带信任锚 PEM：{body}"
         );
+    }
+
+    /// 外部地址字段只随带地址的 internet 许可下发；空字段在 wire 上完全省略；
+    /// 管理视图展示数量与截断。
+    #[tokio::test]
+    async fn pull_and_admin_views_expose_external_addresses_and_omit_empty() {
+        let state = test_state();
+        let now = DateTime::now();
+        state
+            .store
+            .upsert_lighthouse_node(&LighthouseNode {
+                lighthouse_id: "internet".to_string(),
+                node_gateway_id: "gw-001".to_string(),
+                kind: LighthouseKind::Internet,
+                vantage_id: "internet".to_string(),
+                tenant_id: None,
+                endpoint: "https://light.example.test:2034".to_string(),
+                ca_pem: None,
+                network: None,
+                registered_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .expect("node");
+        let expires = crate::infra::date_time_after_seconds(60);
+        let address: wist_contracts::investigation::ExternalAddress =
+            serde_json::from_value(json!({
+                "ip": "203.0.113.10",
+                "family": "v4",
+                "kind": "eip",
+                "sharing": "dedicated",
+                "port_hints": [443]
+            }))
+            .expect("address");
+        let policy = wist_contracts::investigation::ExternalTargetPolicy {
+            scan_ttl_seconds: 3600,
+            max_addresses: 1,
+            max_ports_per_address: 1,
+            max_external_targets: 8,
+            port_scan_enabled: true,
+        };
+        let task = |probe_id: &str,
+                    external_addresses: Vec<wist_contracts::investigation::ExternalAddress>,
+                    external_target_policy: Option<
+            wist_contracts::investigation::ExternalTargetPolicy,
+        >| LighthouseTask {
+            probe_id: probe_id.to_string(),
+            lighthouse_id: "internet".to_string(),
+            vantage_id: "internet".to_string(),
+            kind: LighthouseKind::Internet,
+            tenant_id: "tenant-a".to_string(),
+            env_id: "env-default".to_string(),
+            agent_id: "agent-1".to_string(),
+            gateway_id: "gw-001".to_string(),
+            mode: "existing_listener".to_string(),
+            ports: vec![443],
+            probe_token: "plt_shared".to_string(),
+            created_at: now.clone(),
+            expires_at: expires.clone(),
+            pulled_at: None,
+            external_addresses_truncated: !external_addresses.is_empty(),
+            external_addresses,
+            external_target_policy,
+        };
+        state
+            .store
+            .enqueue_lighthouse_tasks(&[
+                task("prb_ext", vec![address], Some(policy)),
+                task("prb_old", Vec::new(), None),
+            ])
+            .await
+            .expect("enqueue");
+
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/gateway/lighthouse/tasks?lighthouse_id=internet",
+            "",
+            Some(identity_for("gw-001")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = body["tasks"].as_array().expect("tasks");
+        let ext = tasks
+            .iter()
+            .find(|task| task["probe_id"] == "prb_ext")
+            .expect("ext task");
+        assert_eq!(ext["external_addresses"][0]["ip"], "203.0.113.10");
+        assert_eq!(ext["external_target_policy"]["max_external_targets"], 8);
+        assert_eq!(ext["external_target_policy"]["port_scan_enabled"], true);
+        let old = tasks
+            .iter()
+            .find(|task| task["probe_id"] == "prb_old")
+            .expect("old task");
+        assert!(
+            old.get("external_addresses").is_none() && old.get("external_target_policy").is_none(),
+            "无外部地址的许可不写两个字段（旧 light 兼容）：{old}"
+        );
+
+        let (status, body) = send_admin(&state, "/api/v1/admin/lighthouse/tasks").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let views = body["tasks"].as_array().expect("tasks");
+        let ext_view = views
+            .iter()
+            .find(|task| task["probe_id"] == "prb_ext")
+            .expect("ext view");
+        assert_eq!(ext_view["external_addresses_count"], 1);
+        assert_eq!(ext_view["external_addresses_truncated"], true);
+        let old_view = views
+            .iter()
+            .find(|task| task["probe_id"] == "prb_old")
+            .expect("old view");
+        assert_eq!(old_view["external_addresses_count"], 0);
+        assert_eq!(old_view["external_addresses_truncated"], false);
     }
 }

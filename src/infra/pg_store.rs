@@ -2281,10 +2281,23 @@ impl Store for PgStore {
         for task in tasks {
             let ports = serde_json::to_value(&task.ports)
                 .source_err(StoreReason::Json, "serialize lighthouse task ports")?;
+            let external_addresses = serde_json::to_value(&task.external_addresses).source_err(
+                StoreReason::Json,
+                "serialize lighthouse task external addresses",
+            )?;
+            let external_target_policy = task
+                .external_target_policy
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .source_err(
+                    StoreReason::Json,
+                    "serialize lighthouse task external policy",
+                )?;
             sqlx::query(
                 "INSERT INTO lighthouse_tasks \
-                    (probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, probe_token, created_at, expires_at, pulled_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                    (probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, probe_token, created_at, expires_at, pulled_at, external_addresses, external_target_policy, external_addresses_truncated) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
                  ON CONFLICT (probe_id) DO NOTHING",
             )
             .bind(&task.probe_id)
@@ -2301,6 +2314,9 @@ impl Store for PgStore {
             .bind(task.created_at.to_chrono())
             .bind(task.expires_at.to_chrono())
             .bind(task.pulled_at.as_ref().map(|at| at.to_chrono()))
+            .bind(external_addresses)
+            .bind(external_target_policy)
+            .bind(task.external_addresses_truncated)
             .execute(&self.pool)
             .await
             .source_raw_err(StoreReason::Sql, "enqueue lighthouse task")?;
@@ -2332,7 +2348,7 @@ impl Store for PgStore {
         .source_raw_err(StoreReason::Sql, "mark lighthouse tasks pulled")?;
         let rows = sqlx::query(
             "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, \
-                    probe_token, created_at, expires_at, pulled_at \
+                    probe_token, created_at, expires_at, pulled_at, external_addresses, external_target_policy, external_addresses_truncated \
              FROM lighthouse_tasks \
              WHERE lighthouse_id = $1 AND expires_at > $2 \
              ORDER BY created_at, probe_id",
@@ -2351,7 +2367,7 @@ impl Store for PgStore {
     ) -> Result<Vec<LighthouseTask>, StoreError> {
         let rows = sqlx::query(
             "SELECT probe_id, lighthouse_id, vantage_id, kind, tenant_id, env_id, agent_id, gateway_id, mode, ports, \
-                    probe_token, created_at, expires_at, pulled_at \
+                    probe_token, created_at, expires_at, pulled_at, external_addresses, external_target_policy, external_addresses_truncated \
              FROM lighthouse_tasks \
              WHERE ($1::text IS NULL OR tenant_id = $1) \
                AND ($2::text IS NULL OR lighthouse_id = $2) \
@@ -2452,6 +2468,18 @@ fn lighthouse_task_from_row(row: &sqlx::postgres::PgRow) -> Result<LighthouseTas
     let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
     let expires_at: chrono::DateTime<chrono::Utc> = row.get("expires_at");
     let pulled_at: Option<chrono::DateTime<chrono::Utc>> = row.get("pulled_at");
+    let external_addresses_value: serde_json::Value = row.get("external_addresses");
+    let external_addresses: Vec<wist_contracts::investigation::ExternalAddress> =
+        serde_json::from_value(external_addresses_value).source_err(
+            StoreReason::Json,
+            "decode lighthouse task external addresses",
+        )?;
+    let external_target_policy_value: Option<serde_json::Value> = row.get("external_target_policy");
+    let external_addresses_truncated: bool = row.get("external_addresses_truncated");
+    let external_target_policy = external_target_policy_value
+        .map(serde_json::from_value::<wist_contracts::investigation::ExternalTargetPolicy>)
+        .transpose()
+        .source_err(StoreReason::Json, "decode lighthouse task external policy")?;
     Ok(LighthouseTask {
         probe_id: row.get("probe_id"),
         lighthouse_id: row.get("lighthouse_id"),
@@ -2467,6 +2495,9 @@ fn lighthouse_task_from_row(row: &sqlx::postgres::PgRow) -> Result<LighthouseTas
         created_at: DateTime::from_rfc3339(&created_at.to_rfc3339()).unwrap_or_else(DateTime::now),
         expires_at: DateTime::from_rfc3339(&expires_at.to_rfc3339()).unwrap_or_else(DateTime::now),
         pulled_at: pulled_at.and_then(|at| DateTime::from_rfc3339(&at.to_rfc3339())),
+        external_addresses,
+        external_target_policy,
+        external_addresses_truncated,
     })
 }
 
@@ -2536,6 +2567,18 @@ mod tests {
         );
         assert!(schema.contains("CREATE TABLE IF NOT EXISTS lighthouse_tasks"));
         assert!(schema.contains("idx_lighthouse_tasks_pending"));
+        assert!(
+            schema.contains(
+                "ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS external_addresses JSONB NOT NULL DEFAULT '[]'::jsonb"
+            ),
+            "启动幂等加列必须随 schema 编译进来（既有库升级不丢外部地址）"
+        );
+        assert!(schema.contains(
+            "ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS external_target_policy JSONB"
+        ));
+        assert!(schema.contains(
+            "ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS external_addresses_truncated BOOLEAN NOT NULL DEFAULT FALSE"
+        ));
         assert_eq!(
             decode_lighthouse_kind("internal").expect("internal"),
             LighthouseKind::Internal

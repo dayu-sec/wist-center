@@ -49,6 +49,11 @@ pub struct GatewayAtlasSnapshotQuery {
     gateway_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AdminExternalAddressesQuery {
+    tenant: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotMeta {
     tenant: String,
@@ -292,6 +297,43 @@ pub async fn get_gateway_atlas_snapshot(
     };
 
     snapshot_response(&state.config.artifact_dir, &tenant, &kind, &headers)
+}
+
+/// `GET /api/v1/admin/external-addresses?tenant=<cust_id>`
+///
+/// 客户外部地址快照的只读解析视图（不挂在 `exposure` 命名下；不限于暴露面调查）。
+/// 快照缺失 / 解析失败 / schema 不符返回空列表 + warning/error，不 500。
+pub async fn admin_get_external_addresses(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    client: PeerConnectInfo,
+    ApiQuery(query): ApiQuery<AdminExternalAddressesQuery>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = super::admin_auth::require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+
+    let tenant = match require_safe_segment(query.tenant.as_deref(), "tenant") {
+        Ok(value) => value,
+        Err(message) => {
+            return ApiError::bad_request(codes::ATLAS_SNAPSHOT_TENANT_INVALID, message)
+                .into_response();
+        }
+    };
+    let view = crate::infra::external_addresses::load_external_addresses_snapshot(
+        &state.config.artifact_dir,
+        &tenant,
+    );
+    Json(json!({
+        "tenant": tenant,
+        "received_at": view.received_at,
+        "observed_at": view.observed_at,
+        "addresses": view.addresses,
+        "warnings": view.warnings,
+        "errors": view.errors,
+    }))
+    .into_response()
 }
 
 fn snapshot_response(
@@ -950,5 +992,180 @@ mod tests {
         assert!(!is_safe_segment("a/b"));
         assert!(!is_safe_segment(".hidden"));
         assert!(!is_safe_segment("has space"));
+    }
+
+    #[tokio::test]
+    async fn admin_customers_lists_bindings_and_snapshot_tenants_with_external_ips() {
+        let dir = temp_dir("customers");
+        let state = state(&dir, None);
+        state
+            .store
+            .bind_gateway_customer("gw-001", "cust-bound", 100, "test")
+            .await
+            .expect("bind customer");
+        let snapshots = state.config.artifact_dir.join("atlas-snapshots");
+        let snap_dir = snapshots.join("cust-snap");
+        std::fs::create_dir_all(&snap_dir).expect("snap dir");
+        std::fs::write(
+            snap_dir.join("external-addresses.snapshot"),
+            br#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-28T07:00:00Z","addresses":[{"ip":"203.0.113.10","family":"v4","kind":"eip","sharing":"dedicated","external_ref":"eip-1","port_hints":[443]}]}"#,
+        )
+        .expect("snapshot");
+        std::fs::write(
+            snap_dir.join("external-addresses.meta.json"),
+            br#"{"tenant":"cust-snap","kind":"external-addresses","received_at":"2026-12-28T07:01:00Z"}"#,
+        )
+        .expect("meta");
+        let empty_dir = snapshots.join("cust-empty");
+        std::fs::create_dir_all(&empty_dir).expect("empty dir");
+        std::fs::write(empty_dir.join("ztna-asset-model.snapshot"), b"{}").expect("other");
+
+        let (status, _, body) = send(
+            state.clone(),
+            "GET",
+            "/api/v1/admin/customers",
+            Some("admin-tok"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let customers = json["customers"].as_array().expect("customers");
+        let ids: Vec<&str> = customers
+            .iter()
+            .map(|customer| customer["tenant_id"].as_str().expect("tenant"))
+            .collect();
+        assert_eq!(ids, vec!["cust-bound", "cust-empty", "cust-snap"]);
+
+        let bound = customers
+            .iter()
+            .find(|customer| customer["tenant_id"] == "cust-bound")
+            .expect("bound");
+        assert_eq!(bound["gateway_ids"], serde_json::json!(["gw-001"]));
+        assert_eq!(bound["external_addresses"], serde_json::json!([]));
+        assert!(bound["external_addresses_observed_at"].is_null());
+
+        let empty = customers
+            .iter()
+            .find(|customer| customer["tenant_id"] == "cust-empty")
+            .expect("empty");
+        assert_eq!(empty["external_addresses"], serde_json::json!([]));
+        assert_eq!(empty["warnings"], serde_json::json!([]));
+
+        let snap = customers
+            .iter()
+            .find(|customer| customer["tenant_id"] == "cust-snap")
+            .expect("snap");
+        assert_eq!(
+            snap["external_addresses_received_at"],
+            "2026-12-28T07:01:00Z"
+        );
+        assert_eq!(
+            snap["external_addresses_observed_at"],
+            "2026-12-28T07:00:00Z"
+        );
+        assert_eq!(snap["external_addresses"][0]["ip"], "203.0.113.10");
+        assert_eq!(snap["errors"], serde_json::json!([]));
+
+        let (status, _, _) = send(state, "GET", "/api/v1/admin/customers", None, None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_external_addresses_returns_parsed_snapshot_and_degrades_when_missing() {
+        let dir = temp_dir("external-addresses");
+        let state = state(&dir, None);
+        let admin_path = "/api/v1/admin/external-addresses?tenant=c-a";
+
+        // 快照缺失：空列表 + warning，不 500。
+        let (status, _, body) = send(
+            state.clone(),
+            "GET",
+            admin_path,
+            Some("admin-tok"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["tenant"], "c-a");
+        assert_eq!(json["addresses"], serde_json::json!([]));
+        assert_eq!(json["warnings"].as_array().unwrap().len(), 1);
+
+        // 推入快照后返回解析结果与 received_at / observed_at。
+        let snapshot = br#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-28T07:00:00Z","addresses":[{"ip":"203.0.113.10","family":"v4","kind":"eip","sharing":"dedicated","port_hints":[443,80]}]}"#;
+        let put_path = "/api/v1/open/atlas/snapshots/external-addresses?tenant=c-a";
+        let (status, _, _) = send(
+            state.clone(),
+            "PUT",
+            put_path,
+            Some("admin-tok"),
+            Some(snapshot),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = send(
+            state.clone(),
+            "GET",
+            admin_path,
+            Some("admin-tok"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["observed_at"], "2026-12-28T07:00:00Z");
+        assert!(json["received_at"].is_string());
+        assert_eq!(json["addresses"][0]["ip"], "203.0.113.10");
+        assert_eq!(
+            json["addresses"][0]["port_hints"],
+            serde_json::json!([80, 443])
+        );
+        assert_eq!(json["warnings"], serde_json::json!([]));
+        assert_eq!(json["errors"], serde_json::json!([]));
+
+        // 坏 JSON 快照：仍 200，空列表 + errors（不阻断调查）。
+        let (status, _, _) = send(
+            state.clone(),
+            "PUT",
+            put_path,
+            Some("admin-tok"),
+            Some(b"not-json"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = send(
+            state.clone(),
+            "GET",
+            admin_path,
+            Some("admin-tok"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["addresses"], serde_json::json!([]));
+        assert_eq!(json["errors"].as_array().unwrap().len(), 1);
+        assert!(json["observed_at"].is_null());
+
+        // 未带 tenant / 缺令牌。
+        let (status, _, _) = send(
+            state.clone(),
+            "GET",
+            "/api/v1/admin/external-addresses",
+            Some("admin-tok"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = send(state, "GET", admin_path, None, None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

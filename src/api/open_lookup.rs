@@ -568,7 +568,8 @@ mod tests {
                 "accounts",
                 "persistence",
                 "exposure",
-                "telemetry-health"
+                "telemetry-health",
+                "weak-passwords"
             ]
         );
         assert!(is_known_topic("disk"));

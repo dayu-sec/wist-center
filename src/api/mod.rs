@@ -29,6 +29,7 @@ mod atlas_data;
 /// 稳定错误码词表（`{ "error": { "code": … } }` 里 `code` 的唯一来源）。
 pub mod codes;
 mod commands;
+mod customers;
 pub mod error;
 pub use error::{ApiError, ProtocolError, ProtocolErrorEnvelope, Severity};
 mod agent_ca;
@@ -106,7 +107,10 @@ use admin_ops::{
     admin_set_release_status, admin_set_upgrade_plan_archived, admin_show_gateway_status,
     admin_view_gateway_list, admin_view_upgrade_plan,
 };
-use atlas_data::{get_atlas_snapshot, get_gateway_atlas_snapshot, put_atlas_snapshot};
+use atlas_data::{
+    admin_get_external_addresses, get_atlas_snapshot, get_gateway_atlas_snapshot,
+    put_atlas_snapshot,
+};
 use gateway_ops::{
     download_release_artifact, get_gateway_initial_config, get_gateway_upgrade_plan,
     options_gateway_initial_config, query_gateway_initialization_status, register_gateway,
@@ -621,6 +625,16 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/lighthouse/tasks",
             get(lighthouse::admin_list_lighthouse_tasks),
+        )
+        // 管理面：客户外部地址快照视图（Atlas → Center 快照，按 tenant 解析后只读返回）
+        .route(
+            "/api/v1/admin/external-addresses",
+            get(admin_get_external_addresses),
+        )
+        // 管理面：客户列表 + 每个客户的外部地址（去重合并绑定/快照来源）
+        .route(
+            "/api/v1/admin/customers",
+            get(customers::admin_list_customers),
         )
         // 管理面：中心灯塔实测运行态开关（热生效，不重启）
         .route(

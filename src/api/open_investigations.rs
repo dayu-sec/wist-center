@@ -1376,7 +1376,8 @@ mod tests {
                 "accounts",
                 "persistence",
                 "exposure",
-                "telemetry-health"
+                "telemetry-health",
+                "weak-passwords"
             ]
         );
         // 题面参数不开放，capabilities 里也不该出现 parameters（否则是误导）。

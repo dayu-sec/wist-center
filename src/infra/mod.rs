@@ -6,6 +6,8 @@ pub mod cos;
 pub use cos::*;
 pub mod evidence;
 pub use evidence::*;
+pub mod external_addresses;
+pub use external_addresses::*;
 pub mod gateway_ca;
 pub use gateway_ca::*;
 pub mod github;

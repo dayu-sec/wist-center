@@ -488,6 +488,36 @@ async fn resolve_light_probe(
     };
     let created_at = DateTime::now();
     let expires_at = date_time_after_seconds(light_config.task_ttl_seconds);
+    // 客户外部地址（Atlas → Center 快照）：仅随 `kind = internet` 的灯塔许可下发；
+    // 无快照 / 无有效地址时两个字段都省略，旧 light 的 `PulledTask(deny_unknown_fields)` 不受影响。
+    let external_view = crate::infra::external_addresses::load_external_addresses_snapshot(
+        &state.config.artifact_dir,
+        &tenant_id,
+    );
+    for warning in &external_view.warnings {
+        log::warn!(
+            "event=ExternalAddressesWarning tenant_id={} warning={warning}",
+            tenant_id
+        );
+    }
+    for error in &external_view.errors {
+        log::warn!(
+            "event=ExternalAddressesUnavailable tenant_id={} error={error}",
+            tenant_id
+        );
+    }
+    let prepared_external = crate::infra::external_addresses::prepare_external_addresses(
+        external_view.addresses,
+        light_config.external_max_addresses,
+        light_config.external_max_ports_per_address,
+    );
+    let external_policy = wist_contracts::investigation::ExternalTargetPolicy {
+        scan_ttl_seconds: light_config.external_scan_ttl_seconds,
+        max_addresses: light_config.external_max_addresses,
+        max_ports_per_address: light_config.external_max_ports_per_address,
+        max_external_targets: light_config.external_max_targets,
+        port_scan_enabled: light_config.external_port_scan_enabled,
+    };
     let mut tasks: Vec<LighthouseTask> = Vec::new();
     let mut permits: Vec<LighthousePermitRef> = Vec::new();
     for node in targets {
@@ -503,6 +533,16 @@ async fn resolve_light_probe(
                 .into_response());
             }
         };
+        let (external_addresses, external_target_policy, external_addresses_truncated) =
+            if node.kind == LighthouseKind::Internet && !prepared_external.addresses.is_empty() {
+                (
+                    prepared_external.addresses.clone(),
+                    Some(external_policy.clone()),
+                    prepared_external.truncated,
+                )
+            } else {
+                (Vec::new(), None, false)
+            };
         tasks.push(LighthouseTask {
             probe_id: probe_id.clone(),
             lighthouse_id: node.lighthouse_id.clone(),
@@ -518,6 +558,9 @@ async fn resolve_light_probe(
             created_at: created_at.clone(),
             expires_at: expires_at.clone(),
             pulled_at: None,
+            external_addresses,
+            external_target_policy,
+            external_addresses_truncated,
         });
         permits.push(LighthousePermitRef { node, probe_id });
     }
@@ -1149,6 +1192,11 @@ mod tests {
             task_ttl_seconds: 300,
             max_targets: 256,
             allow_insecure_http: false,
+            external_scan_ttl_seconds: 3600,
+            external_max_addresses: 16,
+            external_max_ports_per_address: 64,
+            external_max_targets: 256,
+            external_port_scan_enabled: true,
         }
     }
 
@@ -1298,6 +1346,150 @@ mod tests {
             lighthouses[1].get("network").is_none(),
             "internet 灯塔即使历史行残留 network 也不下发：{lighthouses:?}"
         );
+    }
+
+    /// 外部地址快照：按 `[light]` 策略截断后只随 internet 灯塔许可下发，办公灯塔不带。
+    #[tokio::test]
+    async fn exposure_internet_lighthouse_gets_truncated_external_addresses_only() {
+        let mut state = test_state();
+        let mut light = light_config();
+        light.external_max_addresses = 2;
+        light.external_max_ports_per_address = 2;
+        light.external_max_targets = 8;
+        light.external_scan_ttl_seconds = 120;
+        light.external_port_scan_enabled = false;
+        state.config.light = Some(light);
+        let artifact_dir = std::env::temp_dir().join(format!(
+            "wic-ext-addr-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let snapshot_dir = artifact_dir.join("atlas-snapshots").join("tenant-dev");
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+        std::fs::write(
+            snapshot_dir.join("external-addresses.snapshot"),
+            r#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-28T07:00:00Z","addresses":[
+                {"ip":"203.0.113.10","family":"v4","kind":"eip","sharing":"dedicated","external_ref":"eip-1","port_hints":[443,80,22]},
+                {"ip":"203.0.113.11","family":"v4","kind":"eip","sharing":"unknown"},
+                {"ip":"203.0.113.12","family":"v4","kind":"eip","sharing":"dedicated"}
+            ]}"#,
+        )
+        .expect("snapshot");
+        state.config.artifact_dir = artifact_dir.clone();
+        seed_agent(&state).await;
+        bind_customer(&state).await;
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internet",
+                LighthouseKind::Internet,
+                "internet",
+                None,
+            ))
+            .await
+            .expect("internet node");
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internal-gw-001",
+                LighthouseKind::Internal,
+                "internal-gw-001",
+                Some("tenant-dev"),
+            ))
+            .await
+            .expect("internal node");
+
+        let (status, body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "exposure"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        let now = DateTime::now();
+        let internet_tasks = state
+            .store
+            .pull_lighthouse_tasks("internet", now.clone())
+            .await
+            .expect("pull internet");
+        let internal_tasks = state
+            .store
+            .pull_lighthouse_tasks("internal-gw-001", now)
+            .await
+            .expect("pull internal");
+        assert_eq!(internet_tasks.len(), 1);
+        assert_eq!(internal_tasks.len(), 1);
+        let internet_task = &internet_tasks[0];
+        assert_eq!(
+            internet_task.external_addresses.len(),
+            2,
+            "按策略截断地址数"
+        );
+        assert_eq!(internet_task.external_addresses[0].ip, "203.0.113.10");
+        assert_eq!(internet_task.external_addresses[0].port_hints, vec![22, 80]);
+        let policy = internet_task
+            .external_target_policy
+            .as_ref()
+            .expect("policy attached");
+        assert_eq!(policy.scan_ttl_seconds, 120);
+        assert_eq!(policy.max_addresses, 2);
+        assert_eq!(policy.max_ports_per_address, 2);
+        assert_eq!(policy.max_external_targets, 8);
+        assert!(!policy.port_scan_enabled, "显式关闭扫描");
+        assert!(
+            internet_task.external_addresses_truncated,
+            "截断状态存入库内"
+        );
+
+        let internal_task = &internal_tasks[0];
+        assert!(
+            internal_task.external_addresses.is_empty(),
+            "办公灯塔不接收外部地址"
+        );
+        assert!(internal_task.external_target_policy.is_none());
+        let _ = std::fs::remove_dir_all(artifact_dir);
+    }
+
+    /// 快照缺失 / 无有效地址：两个字段都不写（旧 light 的 deny_unknown_fields 兼容）。
+    #[tokio::test]
+    async fn exposure_without_external_snapshot_omits_external_fields() {
+        let mut state = test_state();
+        state.config.light = Some(light_config());
+        state.config.artifact_dir = std::env::temp_dir().join(format!(
+            "wic-ext-empty-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        seed_agent(&state).await;
+        bind_customer(&state).await;
+        state
+            .store
+            .upsert_lighthouse_node(&lighthouse_node(
+                "internet",
+                LighthouseKind::Internet,
+                "internet",
+                None,
+            ))
+            .await
+            .expect("internet node");
+        let (status, body) = send(
+            &state,
+            "POST",
+            BASE,
+            &json!({"topic": "exposure"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let tasks = state
+            .store
+            .pull_lighthouse_tasks("internet", DateTime::now())
+            .await
+            .expect("pull");
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].external_addresses.is_empty());
+        assert!(tasks[0].external_target_policy.is_none());
     }
 
     /// 运行态总开关：关闭后不再向灯塔队列入队许可（切换热生效）。

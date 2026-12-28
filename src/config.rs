@@ -259,6 +259,16 @@ pub struct LightConfig {
     /// 开发开关：允许 lighthouse endpoint 使用明文 `http://`（默认 `false`，只收 `https://`）。
     /// 取件号与发现端口会走这条连接，生产不得开启。
     pub allow_insecure_http: bool,
+    /// 外部地址扫描缓存 TTL（秒；默认 3600，夹 1..=86400）。
+    pub external_scan_ttl_seconds: u64,
+    /// 单任务最多下发的外部地址数（默认 16，夹 1..=64）。
+    pub external_max_addresses: usize,
+    /// 单地址最多下发的端口提示数（默认 64，夹 1..=1024）。
+    pub external_max_ports_per_address: usize,
+    /// 单任务外部 `ip:port` 探测数上限（默认 256，夹 1..=1024）。
+    pub external_max_targets: usize,
+    /// 是否允许灯塔扫描外部地址开放端口（默认 `true`；`false` 时只用 `port_hints`）。
+    pub external_port_scan_enabled: bool,
 }
 
 /// `[credentials.trust_anchors]`：本服务向 cred 暴露的证书公钥文件（cred 主动拉取）。
@@ -730,6 +740,12 @@ struct RawLightConfig {
     max_targets: Option<usize>,
     /// 开发开关：允许明文 `http://` 灯塔 endpoint（默认关闭）。
     allow_insecure_http: Option<bool>,
+    /// 外部扫描策略默认值（P2）：见 `LightConfig`。
+    external_scan_ttl_seconds: Option<u64>,
+    external_max_addresses: Option<usize>,
+    external_max_ports_per_address: Option<usize>,
+    external_max_targets: Option<usize>,
+    external_port_scan_enabled: Option<bool>,
 }
 
 /// `[credentials] file = "…"` 指向的接入文件。
@@ -1171,16 +1187,45 @@ fn normalize_light(raw: RawLightConfig) -> Result<Option<LightConfig>, ConfigErr
         || raw.environment_id.is_some()
         || raw.task_ttl_seconds.is_some()
         || raw.max_targets.is_some()
-        || raw.allow_insecure_http.is_some();
+        || raw.allow_insecure_http.is_some()
+        || raw.external_scan_ttl_seconds.is_some()
+        || raw.external_max_addresses.is_some()
+        || raw.external_max_ports_per_address.is_some()
+        || raw.external_max_targets.is_some()
+        || raw.external_port_scan_enabled.is_some();
     if !has_values || raw.enabled == Some(false) {
         return Ok(None);
     }
+    use wist_contracts::investigation::{
+        EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES, EXTERNAL_SCAN_DEFAULT_MAX_EXTERNAL_TARGETS,
+        EXTERNAL_SCAN_DEFAULT_MAX_PORTS_PER_ADDRESS, EXTERNAL_SCAN_DEFAULT_PORT_SCAN_ENABLED,
+        EXTERNAL_SCAN_DEFAULT_TTL_SECONDS,
+    };
     Ok(Some(LightConfig {
         environment_id: normalize_optional(raw.environment_id)
             .unwrap_or_else(|| "env-default".to_string()),
         task_ttl_seconds: raw.task_ttl_seconds.unwrap_or(300).clamp(1, 900),
         max_targets: raw.max_targets.unwrap_or(256).clamp(1, 256),
         allow_insecure_http: raw.allow_insecure_http.unwrap_or(false),
+        external_scan_ttl_seconds: raw
+            .external_scan_ttl_seconds
+            .unwrap_or(EXTERNAL_SCAN_DEFAULT_TTL_SECONDS)
+            .clamp(1, 86_400),
+        external_max_addresses: raw
+            .external_max_addresses
+            .unwrap_or(EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES)
+            .clamp(1, 64),
+        external_max_ports_per_address: raw
+            .external_max_ports_per_address
+            .unwrap_or(EXTERNAL_SCAN_DEFAULT_MAX_PORTS_PER_ADDRESS)
+            .clamp(1, 1024),
+        external_max_targets: raw
+            .external_max_targets
+            .unwrap_or(EXTERNAL_SCAN_DEFAULT_MAX_EXTERNAL_TARGETS)
+            .clamp(1, 1024),
+        external_port_scan_enabled: raw
+            .external_port_scan_enabled
+            .unwrap_or(EXTERNAL_SCAN_DEFAULT_PORT_SCAN_ENABLED),
     }))
 }
 
@@ -2635,6 +2680,32 @@ max_targets = 999
         assert_eq!(light.task_ttl_seconds, 900);
         assert_eq!(light.max_targets, 256);
         assert!(!light.allow_insecure_http);
+        assert_eq!(light.external_scan_ttl_seconds, 3600);
+        assert_eq!(light.external_max_addresses, 16);
+        assert_eq!(light.external_max_ports_per_address, 64);
+        assert_eq!(light.external_max_targets, 256);
+        assert!(light.external_port_scan_enabled);
+
+        let clamped: RawCenterConfig = toml::from_str(
+            r#"
+[light]
+enabled = true
+external_scan_ttl_seconds = 0
+external_max_addresses = 0
+external_max_ports_per_address = 99999
+external_max_targets = 99999
+external_port_scan_enabled = false
+"#,
+        )
+        .expect("raw");
+        let config =
+            CenterConfig::from_raw(clamped, Path::new("/tmp/wic-light-clamped")).expect("config");
+        let light = config.light.expect("light");
+        assert_eq!(light.external_scan_ttl_seconds, 1);
+        assert_eq!(light.external_max_addresses, 1);
+        assert_eq!(light.external_max_ports_per_address, 1024);
+        assert_eq!(light.external_max_targets, 1024);
+        assert!(!light.external_port_scan_enabled);
 
         let insecure: RawCenterConfig =
             toml::from_str("[light]\nenabled = true\nallow_insecure_http = true\n").expect("raw");
@@ -2655,6 +2726,16 @@ max_targets = 999
         let absent: RawCenterConfig = toml::from_str("[server]\n").expect("raw");
         let config = CenterConfig::from_raw(absent, Path::new("/tmp")).expect("config");
         assert!(config.light.is_none(), "absent [light] stays disabled");
+
+        // 只配外部扫描字段也启用 [light]（has_values 分支）。
+        let external_only: RawCenterConfig =
+            toml::from_str("[light]\nexternal_max_targets = 8\n").expect("raw");
+        let config =
+            CenterConfig::from_raw(external_only, Path::new("/tmp/wic-light-ext")).expect("config");
+        let light = config.light.expect("external field enables section");
+        assert_eq!(light.external_max_targets, 8);
+        assert_eq!(light.task_ttl_seconds, 300);
+        assert_eq!(light.external_scan_ttl_seconds, 3600);
     }
 
     #[test]

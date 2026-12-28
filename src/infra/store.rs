@@ -5275,6 +5275,9 @@ mod tests {
             created_at: now.clone(),
             expires_at,
             pulled_at: None,
+            external_addresses: Vec::new(),
+            external_target_policy: None,
+            external_addresses_truncated: false,
         };
         store
             .enqueue_lighthouse_tasks(&[

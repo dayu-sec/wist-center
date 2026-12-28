@@ -9185,7 +9185,15 @@ mod tests {
     /// 按需刷新路由：存在、要 admin、未知网关 404；未开 proxy 时明确 503（不入队）。
     #[tokio::test]
     async fn report_agents_route_is_wired_and_fails_closed() {
-        let app = super::super::router_for(test_state());
+        let store = test_store();
+        store
+            .update(|snapshot| {
+                if let Some(gateway) = snapshot.gateways.get_mut("gw-001") {
+                    gateway.gwlinkd_version = Some("0.28.0".to_string());
+                }
+            })
+            .expect("seed gwlinkd version");
+        let app = super::super::router_for(state_with_store(store));
 
         let (status, body) = post_json(
             &app,

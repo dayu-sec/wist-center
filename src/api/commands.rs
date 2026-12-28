@@ -2302,7 +2302,7 @@ mod investigate_tests {
         );
     }
 
-    /// 调查词表只包含 7 个 `EvidenceTable` 题面（`wist-contracts` 注册表）：
+    /// 调查词表只包含 `EvidenceTable` 题面（`wist-contracts` 注册表）：
     /// `flow-watch` 已迁出到独立限时观测通道，不再走调查下发。
     #[test]
     fn investigate_topics_are_the_seven_evidence_table_topics() {
@@ -2315,7 +2315,8 @@ mod investigate_tests {
                 "persistence",
                 "exposure",
                 "logins",
-                "telemetry-health"
+                "telemetry-health",
+                "weak-passwords"
             ]
         );
         assert!(!INVESTIGATE_TOPICS.contains(&"flow-watch"));

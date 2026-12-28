@@ -163,6 +163,12 @@ issuer_public_key_path = ""
 # environment_id = "env-default"      # 与 agent 证书 URI SAN 的 env 段一致
 # task_ttl_seconds = 300
 # max_targets = 256
+# 外部地址扫描策略（客户外部地址快照 `external-addresses`，默认值）：
+# external_scan_ttl_seconds = 3600
+# external_max_addresses = 16
+# external_max_ports_per_address = 64
+# external_max_targets = 256
+# external_port_scan_enabled = true
 #
 # ── 可选：本进程运行日志（缺省 info / text / stderr；`RUST_LOG` 环境变量优先）──
 # [log]

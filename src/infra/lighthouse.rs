@@ -6,6 +6,7 @@
 //! 设计见 `wist-design/doc/design/center/exposure-reachability-lighthouse-plan.md`。
 
 use serde::{Deserialize, Serialize};
+use wist_contracts::investigation::{ExternalAddress, ExternalTargetPolicy};
 use wist_control::types::DateTime;
 
 /// 灯塔 vantage 类型。
@@ -101,6 +102,15 @@ pub struct LighthouseTask {
     /// 首次被灯塔拉走的时刻。
     #[serde(default)]
     pub pulled_at: Option<DateTime>,
+    /// 客户外部地址（仅 `kind = internet` 且快照有有效地址时非空；按 `[light]` 策略截断）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_addresses: Vec<ExternalAddress>,
+    /// 外部目标策略（与 `external_addresses` 同时出现；无外部地址时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_target_policy: Option<ExternalTargetPolicy>,
+    /// 下发的外部地址是否被 `[light]` 策略截断（仅管理面展示；不随灯塔许可下发）。
+    #[serde(default)]
+    pub external_addresses_truncated: bool,
 }
 
 /// 校验节点 / vantage 标识：非空、<=128 字节、只含 `[A-Za-z0-9._:-]`。
@@ -350,5 +360,38 @@ mod tests {
         let now = DateTime::now();
         let later = date_time_after_seconds(300);
         assert!(later.to_chrono() > now.to_chrono());
+    }
+
+    #[test]
+    fn old_lighthouse_task_defaults_external_fields() {
+        let now = DateTime::now();
+        let task = LighthouseTask {
+            probe_id: "prb_old".to_string(),
+            lighthouse_id: "internet".to_string(),
+            vantage_id: "internet".to_string(),
+            kind: LighthouseKind::Internet,
+            tenant_id: "tenant-a".to_string(),
+            env_id: "env-default".to_string(),
+            agent_id: "agent-1".to_string(),
+            gateway_id: "gw-001".to_string(),
+            mode: "existing_listener".to_string(),
+            ports: Vec::new(),
+            probe_token: "plt_old".to_string(),
+            created_at: now.clone(),
+            expires_at: now,
+            pulled_at: None,
+            external_addresses: Vec::new(),
+            external_target_policy: None,
+            external_addresses_truncated: false,
+        };
+        let mut value = serde_json::to_value(&task).expect("json");
+        let object = value.as_object_mut().expect("object");
+        object.remove("external_addresses");
+        object.remove("external_target_policy");
+        object.remove("external_addresses_truncated");
+        let parsed: LighthouseTask = serde_json::from_value(value).expect("old payload");
+        assert!(parsed.external_addresses.is_empty());
+        assert!(parsed.external_target_policy.is_none());
+        assert!(!parsed.external_addresses_truncated);
     }
 }

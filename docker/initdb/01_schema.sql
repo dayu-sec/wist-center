@@ -365,11 +365,17 @@ CREATE TABLE IF NOT EXISTS lighthouse_tasks (
   probe_token TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at TIMESTAMPTZ NOT NULL,
-  pulled_at TIMESTAMPTZ
+  pulled_at TIMESTAMPTZ,
+  external_addresses JSONB NOT NULL DEFAULT '[]'::jsonb,
+  external_target_policy JSONB,
+  external_addresses_truncated BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx_lighthouse_tasks_pending
   ON lighthouse_tasks (lighthouse_id, expires_at);
 ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS gateway_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS external_addresses JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS external_target_policy JSONB;
+ALTER TABLE lighthouse_tasks ADD COLUMN IF NOT EXISTS external_addresses_truncated BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- 中心灯塔实测运行态开关（全局单例；管理面热切换，不重启服务）。
 -- 未写入行 = 默认开启（enabled = TRUE）。
