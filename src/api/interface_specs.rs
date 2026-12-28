@@ -349,6 +349,21 @@ pub(super) fn gateway_openapi_document(base_url: &str) -> Value {
                     }
                 }
             },
+            "/api/v1/gateway/lighthouse/external-addresses": {
+                "get": {
+                    "summary": "拉取客户外部地址清单（周期扫描用）",
+                    "description": "共享互联网灯塔周期拉取 Center 外部地址快照中允许扫描的客户地址与策略（按 [light] 策略截断）；办公灯塔返回空清单。",
+                    "tags": ["gateway"],
+                    "parameters": [query_param("lighthouse_id", true, "灯塔 id（必须由当前节点注册）")],
+                    "responses": {
+                        "200": object_response("客户外部地址清单"),
+                        "400": error_response("参数不合法"),
+                        "401": error_response("缺少或无效的网关客户端证书"),
+                        "404": error_response("灯塔不存在或不属于当前节点"),
+                        "500": error_response("内部错误")
+                    }
+                }
+            },
             "/api/v1/gateway/proxy-requests": {
                 "get": {
                     "summary": "长轮询网关控制台代理请求",

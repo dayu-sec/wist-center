@@ -616,6 +616,10 @@ pub fn router_for(state: ApiState) -> Router {
             "/api/v1/gateway/lighthouse/tasks",
             get(lighthouse::pull_lighthouse_tasks),
         )
+        .route(
+            "/api/v1/gateway/lighthouse/external-addresses",
+            get(lighthouse::pull_lighthouse_external_addresses),
+        )
         // 管理面：已注册灯塔节点列表（节点态势按 node_gateway_id 关联区分网关 / 探灯）
         .route(
             "/api/v1/admin/lighthouse/nodes",

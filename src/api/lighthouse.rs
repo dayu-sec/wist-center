@@ -59,6 +59,12 @@ pub struct LighthouseTasksQuery {
     pub lighthouse_id: String,
 }
 
+/// `GET /api/v1/gateway/lighthouse/external-addresses` 查询参数。
+#[derive(Debug, Deserialize)]
+pub struct LighthouseExternalAddressesQuery {
+    pub lighthouse_id: String,
+}
+
 async fn authorize_gateway(
     state: &ApiState,
     identity: Option<Extension<VerifiedGatewayIdentity>>,
@@ -379,6 +385,121 @@ pub async fn pull_lighthouse_tasks(
         .map(|task| task_view(task, max_targets))
         .collect();
     (StatusCode::OK, Json(json!({ "tasks": views }))).into_response()
+}
+
+/// 灯塔周期同步客户外部地址清单：`GET /api/v1/gateway/lighthouse/external-addresses`。
+///
+/// 共享 `internet` 灯塔返回 Center 快照中所有有外部地址的客户（按 `[light]` 策略截断）；
+/// `internal` 办公灯塔按设计不扫描公网地址，返回空清单。
+pub async fn pull_lighthouse_external_addresses(
+    State(state): State<ApiState>,
+    identity: Option<Extension<VerifiedGatewayIdentity>>,
+    client: PeerConnectInfo,
+    ApiQuery(query): ApiQuery<LighthouseExternalAddressesQuery>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    let identity = match authorize_gateway(&state, identity, &client_key).await {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    if let Err(message) = validate_lighthouse_identifier("lighthouse_id", &query.lighthouse_id) {
+        return ApiError::bad_request(codes::COMMAND_PAYLOAD_INVALID, message).into_response();
+    }
+    let node = match state.store.get_lighthouse_node(&query.lighthouse_id).await {
+        Ok(Some(node)) => node,
+        Ok(None) => {
+            return ApiError::not_found(
+                codes::LIGHTHOUSE_NODE_NOT_FOUND,
+                format!("lighthouse {} is not registered", query.lighthouse_id),
+            )
+            .into_response();
+        }
+        Err(err) => {
+            return ApiError::internal_with(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::LIGHTHOUSE_STORE_UNAVAILABLE,
+                "failed to load lighthouse node",
+                err.display_chain(),
+            )
+            .into_response();
+        }
+    };
+    if node.node_gateway_id != identity.gateway_id {
+        return ApiError::not_found(
+            codes::LIGHTHOUSE_NODE_NOT_FOUND,
+            format!("lighthouse {} is not registered", query.lighthouse_id),
+        )
+        .into_response();
+    }
+    let light_config = state.config.light.as_ref();
+    let scan_ttl_seconds = light_config
+        .map(|config| config.external_scan_ttl_seconds)
+        .unwrap_or(wist_contracts::investigation::EXTERNAL_SCAN_DEFAULT_TTL_SECONDS);
+    let max_addresses = light_config
+        .map(|config| config.external_max_addresses)
+        .unwrap_or(wist_contracts::investigation::EXTERNAL_SCAN_DEFAULT_MAX_ADDRESSES);
+    let max_ports_per_address = light_config
+        .map(|config| config.external_max_ports_per_address)
+        .unwrap_or(wist_contracts::investigation::EXTERNAL_SCAN_DEFAULT_MAX_PORTS_PER_ADDRESS);
+    let max_external_targets = light_config
+        .map(|config| config.external_max_targets)
+        .unwrap_or(wist_contracts::investigation::EXTERNAL_SCAN_DEFAULT_MAX_EXTERNAL_TARGETS);
+    let port_scan_enabled = light_config
+        .map(|config| config.external_port_scan_enabled)
+        .unwrap_or(wist_contracts::investigation::EXTERNAL_SCAN_DEFAULT_PORT_SCAN_ENABLED);
+    let policy = json!({
+        "scan_ttl_seconds": scan_ttl_seconds,
+        "max_addresses": max_addresses,
+        "max_ports_per_address": max_ports_per_address,
+        "max_external_targets": max_external_targets,
+        "port_scan_enabled": port_scan_enabled,
+    });
+    let mut tenants = Vec::new();
+    if node.kind == LighthouseKind::Internet {
+        let artifact_dir = &state.config.artifact_dir;
+        for tenant in crate::infra::external_addresses::list_snapshot_tenants(artifact_dir) {
+            if !crate::infra::external_addresses::external_snapshot_exists(artifact_dir, &tenant) {
+                continue;
+            }
+            let view = crate::infra::external_addresses::load_external_addresses_snapshot(
+                artifact_dir,
+                &tenant,
+            );
+            if !view.errors.is_empty() {
+                log::warn!(
+                    "event=ExternalAddressesUnavailable tenant_id={} error={}",
+                    tenant,
+                    view.errors.join("; ")
+                );
+                continue;
+            }
+            let prepared = crate::infra::external_addresses::prepare_external_addresses(
+                view.addresses,
+                max_addresses,
+                max_ports_per_address,
+            );
+            if prepared.addresses.is_empty() {
+                continue;
+            }
+            tenants.push(json!({
+                "tenant_id": tenant,
+                "observed_at": view.observed_at,
+                "received_at": view.received_at,
+                "truncated": prepared.truncated,
+                "addresses": prepared.addresses,
+                "policy": policy,
+            }));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "lighthouse_id": query.lighthouse_id,
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "tenants": tenants,
+        })),
+    )
+        .into_response()
 }
 
 /// 管理面灯塔节点视图：不返回 `ca_pem`（节点列表不展示信任锚，避免载荷过大）。
@@ -1122,6 +1243,92 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn external_addresses_sync_returns_internet_tenants_and_empty_for_internal() {
+        let mut state = test_state();
+        let dir = std::env::temp_dir().join(format!(
+            "wic-ext-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let tenant_dir = dir.join("atlas-snapshots").join("tenant-a");
+        std::fs::create_dir_all(&tenant_dir).expect("mkdir");
+        std::fs::write(
+            tenant_dir.join("external-addresses.snapshot"),
+            r#"{"schema":"wist.external_addresses/v1","observed_at":"2026-12-27T16:31:01Z","addresses":[{"ip":"203.0.113.10","family":"v4","kind":"eip","sharing":"dedicated"}]}"#,
+        )
+        .expect("write snapshot");
+        state.config.artifact_dir = dir.clone();
+        let now = DateTime::now();
+        state
+            .store
+            .upsert_lighthouse_node(&LighthouseNode {
+                lighthouse_id: "internet".to_string(),
+                node_gateway_id: "gw-001".to_string(),
+                kind: LighthouseKind::Internet,
+                vantage_id: "internet".to_string(),
+                tenant_id: None,
+                endpoint: "https://light.example".to_string(),
+                ca_pem: None,
+                network: None,
+                registered_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .expect("internet node");
+        state
+            .store
+            .upsert_lighthouse_node(&LighthouseNode {
+                lighthouse_id: "internal-gw-001".to_string(),
+                node_gateway_id: "gw-001".to_string(),
+                kind: LighthouseKind::Internal,
+                vantage_id: "internal-gw-001".to_string(),
+                tenant_id: Some("tenant-a".to_string()),
+                endpoint: "https://internal.example".to_string(),
+                ca_pem: None,
+                network: None,
+                registered_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .expect("internal node");
+        state
+            .store
+            .bind_gateway_customer("gw-001", "tenant-a", 100, "test")
+            .await
+            .expect("bind");
+
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/gateway/lighthouse/external-addresses?lighthouse_id=internet",
+            "",
+            Some(identity_for("gw-001")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tenants = body["tenants"].as_array().expect("tenants");
+        assert_eq!(tenants.len(), 1, "{body}");
+        assert_eq!(tenants[0]["tenant_id"], "tenant-a");
+        assert_eq!(tenants[0]["addresses"][0]["ip"], "203.0.113.10");
+        assert_eq!(tenants[0]["policy"]["scan_ttl_seconds"], 3600);
+
+        let (status, body) = send(
+            &state,
+            "GET",
+            "/api/v1/gateway/lighthouse/external-addresses?lighthouse_id=internal-gw-001",
+            "",
+            Some(identity_for("gw-001")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["tenants"].as_array().expect("tenants").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
