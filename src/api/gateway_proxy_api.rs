@@ -831,7 +831,7 @@ mod tests {
             Some("Bearer wmg_test")
         );
         // 浏览器伪造的代理客户端身份头不会被透传（只由中心按 admin 凭据写入）。
-        assert!(forwarded.headers.get(PROXY_CLIENT_HEADER).is_none());
+        assert!(!forwarded.headers.contains_key(PROXY_CLIENT_HEADER));
         // handler 返回后 guard 会把排队项清掉（spawn 的 best-effort 清理）。
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(file_store.load().expect("load").proxy_requests.is_empty());

@@ -2619,15 +2619,12 @@ impl FileStore {
         if !ready {
             return Ok(None);
         }
-        let response =
-            self.update(|snapshot| {
-                let Some(index) = snapshot.proxy_requests.iter().position(|entry| {
-                    entry.request.id == request_id && entry.gateway_id == gateway_id
-                }) else {
-                    return None;
-                };
-                snapshot.proxy_requests.remove(index).response
+        let response = self.update(|snapshot| {
+            let index = snapshot.proxy_requests.iter().position(|entry| {
+                entry.request.id == request_id && entry.gateway_id == gateway_id
             })?;
+            snapshot.proxy_requests.remove(index).response
+        })?;
         Ok(response)
     }
 

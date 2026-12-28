@@ -1091,19 +1091,18 @@ pub async fn submit_gateway_status(
                 disk_available_bytes: input.disk_available_bytes,
             };
             let update_result = state.store.upsert_gateway_status(&update).await;
-            if let Some(enabled) = reported_light_enabled(&headers) {
-                if let Err(err) = state
+            if let Some(enabled) = reported_light_enabled(&headers)
+                && let Err(err) = state
                     .store
                     .set_gateway_light_enabled(&input.gateway_id, enabled)
                     .await
-                {
-                    log::warn!(
-                        "event=GatewayLightEnabledPersistFailed gateway_id={} enabled={} error={}",
-                        input.gateway_id,
-                        enabled,
-                        err.display_chain()
-                    );
-                }
+            {
+                log::warn!(
+                    "event=GatewayLightEnabledPersistFailed gateway_id={} enabled={} error={}",
+                    input.gateway_id,
+                    enabled,
+                    err.display_chain()
+                );
             }
             if let Err(err) = update_result {
                 return super::error::internal_response(

@@ -274,7 +274,7 @@ pub async fn admin_launch_agent_investigation(
     };
 
     // payload 只留「查什么」：`path` 不在词表里（见上方文档）。
-    let mut payload = launch_payload(&agent_id, topic, &request, on_busy.as_deref());
+    let mut payload = launch_payload(&agent_id, topic, &request, on_busy);
     if let Some(token) = light_probe.token.as_ref()
         && !light_probe.permits.is_empty()
         && let Some(object) = payload.as_object_mut()
@@ -362,6 +362,7 @@ struct LighthousePermitRef {
 /// - 未配 `[light]` → 直接跳过（保持既有只读行为）；
 /// - 没有客户绑定 / 没有注册灯塔 → 跳过并记原因，不阻断本机调查；
 /// - 端口由本次暴露面调查发现（agentd 本地扫描后随灯塔认领提交），许可不预置端口。
+#[allow(clippy::result_large_err)]
 async fn resolve_light_probe(
     state: &ApiState,
     gateway_id: &str,

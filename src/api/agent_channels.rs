@@ -74,6 +74,7 @@ fn clean_reason(reason: Option<String>) -> Option<String> {
 }
 
 /// 管理面迁出通道的公共入口：鉴权 → 网关可下发 → 组 payload（带 `agent_id`）→ 下发。
+#[allow(clippy::too_many_arguments)]
 async fn launch_admin_channel(
     state: &ApiState,
     client: PeerConnectInfo,

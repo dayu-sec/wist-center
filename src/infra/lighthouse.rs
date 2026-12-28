@@ -67,7 +67,7 @@ impl LighthouseNode {
     /// 互联网灯塔的「侧」就是公网，宿主默认路由网卡通常是云 VPC 私网，不能代表灯塔侧网络。
     pub fn effective_network(&self) -> Option<&str> {
         (self.kind == LighthouseKind::Internal)
-            .then(|| self.network.as_deref())
+            .then_some(self.network.as_deref())
             .flatten()
             .map(str::trim)
             .filter(|value| !value.is_empty())

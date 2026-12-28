@@ -65,6 +65,7 @@ pub struct LighthouseExternalAddressesQuery {
     pub lighthouse_id: String,
 }
 
+#[allow(clippy::result_large_err)]
 async fn authorize_gateway(
     state: &ApiState,
     identity: Option<Extension<VerifiedGatewayIdentity>>,
