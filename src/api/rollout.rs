@@ -666,6 +666,27 @@ pub(super) fn approve_plan(plan: &mut UpgradePlanRecord) -> bool {
     entered
 }
 
+/// 取消一份尚未终结的计划（`draft` / `rolling` → `canceled`）。
+///
+/// 返回 `false` 表示计划已终结（由调用方折 409）。取消后中心不会再下发该计划的后续阶段
+/// （[`active_plan_for_gateway`] / [`prepare_wparse_dispatch`] 都只看 `rolling`）；尚未下发的
+/// `pending` 条目记为 `failed` 并写明原因，已下发 `dispatched` 的条目保持原状（网关可能在跑，
+/// 中心不伪造它的结局）。
+pub(super) fn cancel_plan(plan: &mut UpgradePlanRecord) -> bool {
+    if !matches!(plan.status.as_str(), "draft" | "rolling") {
+        return false;
+    }
+    plan.status = "canceled".to_string();
+    for entry in plan.entries.iter_mut() {
+        if entry.status == "pending" {
+            entry.status = "failed".to_string();
+            entry.detail = "计划已取消：未下发".to_string();
+            entry.updated_at = DateTime::now();
+        }
+    }
+    true
+}
+
 /// 当前阶段各条目的状态（闸门 / 收尾只看这些）；越界 → 空。
 fn current_phase_statuses(plan: &UpgradePlanRecord) -> Vec<String> {
     let idx = plan.current_phase as usize;

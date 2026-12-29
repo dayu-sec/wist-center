@@ -3007,6 +3007,57 @@ pub async fn admin_approve_upgrade_plan(
     Json(rollout::plan_view(&plan)).into_response()
 }
 
+/// 取消灰度发布计划：`POST /api/v1/admin/rollout-plans/cancel`（模型 `AdminCancelUpgradePlan`）。
+/// 只受理尚未终结的计划（`draft` / `rolling`）→ `canceled`；终结后再取消 → 409。
+pub async fn admin_cancel_upgrade_plan(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    client: PeerConnectInfo,
+    ApiJson(request): ApiJson<rollout::PlanRefRequest>,
+) -> Response {
+    let client_key = rate_limit::client_key(client);
+    if let Err(response) = require_admin_bearer(&state, &headers, &client_key) {
+        return response;
+    }
+    let plan_id = request.plan_id.trim().to_string();
+    let Some(mut plan) = (match state.store.get_upgrade_plan(&plan_id).await {
+        Ok(value) => value,
+        Err(err) => {
+            return super::error::internal_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                super::codes::ROLLOUT_PLAN_LOAD_FAILED,
+                "failed to load rollout plan",
+                err.display_chain(),
+            );
+        }
+    }) else {
+        return super::error::ApiError::not_found(
+            super::codes::ROLLOUT_PLAN_NOT_FOUND,
+            format!("unknown rollout plan {plan_id}"),
+        )
+        .into_response();
+    };
+    if !rollout::cancel_plan(&mut plan) {
+        return super::error::ApiError::conflict(
+            super::codes::PLAN_NOT_CANCELABLE,
+            format!(
+                "rollout plan {plan_id} is {}, only a draft or rolling plan can be canceled",
+                plan.status
+            ),
+        )
+        .into_response();
+    }
+    if let Err(err) = state.store.save_upgrade_plan(&plan).await {
+        return super::error::internal_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            super::codes::ROLLOUT_PLAN_STORE_FAILED,
+            "failed to store rollout plan",
+            err.display_chain(),
+        );
+    }
+    Json(rollout::plan_view(&plan)).into_response()
+}
+
 /// 人工推进到下一阶段：`POST /api/v1/admin/rollout-plans/advance`（模型 `AdminAdvanceUpgradePlan`）。
 pub async fn admin_advance_upgrade_plan(
     State(state): State<ApiState>,
@@ -4621,6 +4672,79 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
+    /// 取消：draft / rolling → canceled；尚未下发的条目落了原因，终结后不可再取消
+    /// （已取消 / 已完成 / 已失败都回 409）。
+    #[tokio::test]
+    async fn cancel_marks_draft_and_rolling_canceled_then_conflicts() {
+        // draft 可直接取消。
+        let (_state, app, draft_id) = create_plan(2, 1).await;
+        let (status, plan) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/cancel",
+            serde_json::json!({ "plan_id": draft_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plan["status"], "canceled");
+        let (status, detail) =
+            get_json(&app, &format!("/api/v1/admin/rollout-plans/{draft_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = detail["entries"].as_array().expect("entries");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["status"] == "failed"
+                    && entry["detail"] == "计划已取消：未下发"),
+            "未下发条目应写清取消原因：{detail}"
+        );
+        // 已取消不可再批准 / 再取消。
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/approve",
+            serde_json::json!({ "plan_id": draft_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, body) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/cancel",
+            serde_json::json!({ "plan_id": draft_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"]["code"],
+            super::super::codes::PLAN_NOT_CANCELABLE
+        );
+
+        // rolling 也可取消：未下发条目同样落了原因。
+        let (_state, app, rolling_id) = create_plan(2, 1).await;
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/approve",
+            serde_json::json!({ "plan_id": rolling_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, plan) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/cancel",
+            serde_json::json!({ "plan_id": rolling_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plan["status"], "canceled");
+
+        // 未知计划 → 404。
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/admin/rollout-plans/cancel",
+            serde_json::json!({ "plan_id": "plan-nope" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     /// 未知计划：批准/推进/查看 → **404**。
     #[tokio::test]
     async fn rollout_actions_on_unknown_plan_are_404() {
@@ -4628,6 +4752,7 @@ mod tests {
         for uri in [
             "/api/v1/admin/rollout-plans/approve",
             "/api/v1/admin/rollout-plans/advance",
+            "/api/v1/admin/rollout-plans/cancel",
         ] {
             let (status, _) =
                 post_json(&app, uri, serde_json::json!({ "plan_id": "plan-nope" })).await;

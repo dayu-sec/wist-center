@@ -166,6 +166,7 @@ codes! {
     PLAN_NOT_ADVANCABLE => "plan_not_advancable",
     PLAN_NOT_APPROVABLE => "plan_not_approvable",
     PLAN_NOT_ARCHIVABLE => "plan_not_archivable",
+    PLAN_NOT_CANCELABLE => "plan_not_cancelable",
     PLAN_NOT_DELETABLE => "plan_not_deletable",
     PLAN_NOT_RETRYABLE => "plan_not_retryable",
     PLATFORM_UNDERIVABLE => "platform_underivable",

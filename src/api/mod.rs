@@ -93,13 +93,13 @@ pub(crate) fn is_tag_safe(value: &str) -> bool {
 
 use admin_ops::{
     admin_advance_upgrade_plan, admin_approve_upgrade_plan, admin_bind_gateway_customer,
-    admin_cancel_job, admin_create_gateway_instance, admin_create_upgrade_plan,
-    admin_delete_upgrade_plan, admin_dispatch_global_policy, admin_get_agent_history,
-    admin_get_gateway_history, admin_get_gateway_initial_config, admin_get_gateway_uptime,
-    admin_get_job, admin_get_release_job, admin_latest_bind_command, admin_list_agents,
-    admin_list_gateway_agents, admin_list_gateway_binding_history, admin_list_gateway_instances,
-    admin_list_gateway_lifecycle, admin_list_gateway_status, admin_list_jobs,
-    admin_list_package_sources, admin_list_release_jobs, admin_list_releases,
+    admin_cancel_job, admin_cancel_upgrade_plan, admin_create_gateway_instance,
+    admin_create_upgrade_plan, admin_delete_upgrade_plan, admin_dispatch_global_policy,
+    admin_get_agent_history, admin_get_gateway_history, admin_get_gateway_initial_config,
+    admin_get_gateway_uptime, admin_get_job, admin_get_release_job, admin_latest_bind_command,
+    admin_list_agents, admin_list_gateway_agents, admin_list_gateway_binding_history,
+    admin_list_gateway_instances, admin_list_gateway_lifecycle, admin_list_gateway_status,
+    admin_list_jobs, admin_list_package_sources, admin_list_release_jobs, admin_list_releases,
     admin_list_upgrade_plans, admin_package_source_latest, admin_publish_release,
     admin_publish_release_batch, admin_release_gateway_wp_ins_id, admin_resolve_cos,
     admin_resolve_github_release, admin_resolve_hub, admin_retry_upgrade_plan,
@@ -846,6 +846,11 @@ pub fn router_for(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/rollout-plans/advance",
             post(admin_advance_upgrade_plan),
+        )
+        // 取消尚未终结的计划：draft / rolling → canceled；取消后不再下发后续阶段。
+        .route(
+            "/api/v1/admin/rollout-plans/cancel",
+            post(admin_cancel_upgrade_plan),
         )
         // 重派失败目标：**新建**一份补跑计划（新 plan_id —— 网关按 plan_id 去重，同一份改状态是假重试）
         .route(
