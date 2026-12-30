@@ -404,6 +404,9 @@ pub struct WparseReleaseConfig {
     pub allow_manual_tag: bool,
     /// 单次发布最多扇出多少台网关。
     pub max_targets: usize,
+    /// Git Proxy 的网关可达基址：install-all 脚本据此拼 `WPARSE_PROJECT_*_REPO`。
+    /// 渲染源是部署栈的 `GIT_PROXY_PUBLIC_BASE`（缺省由域名+端口推导）。
+    pub git_proxy_base: Option<String>,
     pub repos: Vec<WparseRepoConfig>,
 }
 
@@ -414,6 +417,7 @@ impl Default for WparseReleaseConfig {
             tag_cache_seconds: DEFAULT_TAG_CACHE_SECONDS,
             allow_manual_tag: false,
             max_targets: DEFAULT_MAX_TARGETS,
+            git_proxy_base: None,
             repos: Vec::new(),
         }
     }
@@ -452,10 +456,13 @@ impl TagProviderKind {
 /// 一个可发布 repo 的配置。
 #[derive(Clone)]
 pub struct WparseRepoConfig {
-    /// 入口名（路由段 / 前端标识）；固定用 `wparse-rules` / `wparse-infra`。
+    /// 入口名（路由段 / 前端标识）；如 `wparse-rules` / `wparse-infra` / `wparse-infra-platform`。
     pub name: String,
     /// reload 的 group：`models` / `infra`。
     pub group: String,
+    /// 只作用于某个 Gateway 部署模式：`self`（自建）/ `platform`（平台模式）；None = 通用。
+    /// 同 group 允许多个 repo 的前提是它们分别绑定不同模式。
+    pub mode: Option<String>,
     pub provider: TagProviderKind,
     /// provider 原生标识：CNB 是 `group/.../repo`，GitHub 是 `owner/repo`。
     pub repo: String,
@@ -470,6 +477,7 @@ impl std::fmt::Debug for WparseRepoConfig {
         f.debug_struct("WparseRepoConfig")
             .field("name", &self.name)
             .field("group", &self.group)
+            .field("mode", &self.mode)
             .field("provider", &self.provider)
             .field("repo", &self.repo)
             .field("token", &self.token.as_ref().map(|_| "***"))
@@ -670,6 +678,7 @@ struct RawWparseReleaseConfig {
     tag_cache_seconds: Option<u64>,
     allow_manual_tag: Option<bool>,
     max_targets: Option<usize>,
+    git_proxy_base: Option<String>,
     #[serde(default)]
     repos: Vec<RawWparseRepo>,
 }
@@ -678,6 +687,7 @@ struct RawWparseReleaseConfig {
 struct RawWparseRepo {
     name: String,
     group: String,
+    mode: Option<String>,
     provider: String,
     repo: String,
     token: Option<String>,
@@ -1433,6 +1443,9 @@ fn expand_raw_env(raw: &mut RawCenterConfig, env: &EnvDict) -> Result<(), Config
         }
     }
     // 规则发布入口：repo 与 token 都可能写成 `${VAR}`（token 通常是 `${SEC_...}`）。
+    if let Some(base) = raw.wparse_release.git_proxy_base.as_ref() {
+        raw.wparse_release.git_proxy_base = Some(expand(env, base)?);
+    }
     for repo in &mut raw.wparse_release.repos {
         repo.repo = expand(env, &repo.repo)?;
         if let Some(token) = repo.token.as_ref() {
@@ -1769,9 +1782,21 @@ fn normalize_wparse_release(
         ));
     }
     let allow_manual_tag = raw.allow_manual_tag.unwrap_or(false);
+    let git_proxy_base =
+        normalize_optional(raw.git_proxy_base).map(|base| base.trim_end_matches('/').to_string());
+    if let Some(base) = git_proxy_base.as_deref()
+        && !(base.starts_with("http://") || base.starts_with("https://"))
+    {
+        return Err(config_validation(
+            "wparse_release.git_proxy_base must start with http:// or https://",
+        ));
+    }
     let mut repos = Vec::with_capacity(raw.repos.len());
     let mut seen = HashSet::new();
-    let mut groups = HashSet::new();
+    // group → 该组已占用的 mode 列表（None = 通用；一个 group 要么只有一个通用 repo，
+    // 要么只能按不同部署模式各配一个，不能混用）。
+    let mut group_modes: std::collections::HashMap<String, Vec<Option<String>>> =
+        std::collections::HashMap::new();
     for item in raw.repos {
         let name = item.name.trim().to_string();
         if name.is_empty()
@@ -1795,11 +1820,39 @@ fn normalize_wparse_release(
                 item.group
             )));
         }
-        if !groups.insert(group.clone()) {
+        let mode = match item
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            None => None,
+            Some(raw_mode) => {
+                let normalized = raw_mode.to_ascii_lowercase();
+                if normalized != "platform" && normalized != "self" {
+                    return Err(config_validation(format!(
+                        "wparse_release.repos[{name}].mode must be `platform` or `self`, got {:?}",
+                        item.mode
+                    )));
+                }
+                Some(normalized)
+            }
+        };
+        let existing_modes = group_modes.entry(group.clone()).or_default();
+        let duplicate = match &mode {
+            // 通用 repo 与按模式的 repo 不能共存；两个通用 repo 当然也不能。
+            None => !existing_modes.is_empty(),
+            Some(new_mode) => existing_modes.iter().any(|existing| {
+                existing.is_none() || existing.as_deref() == Some(new_mode.as_str())
+            }),
+        };
+        if duplicate {
             return Err(config_validation(format!(
-                "wparse_release.repos[].group duplicated: {group} (each reload group can only have one repo)"
+                "wparse_release.repos[].group duplicated: {group} (same deployment mode; \
+                 each reload group/mode can only have one repo)"
             )));
         }
+        existing_modes.push(mode.clone());
         let provider = TagProviderKind::parse(&item.provider).ok_or_else(|| {
             config_validation(format!(
                 "wparse_release.repos[{name}].provider must be `cnb`, `github`, or `manual`, got {:?}",
@@ -1819,6 +1872,7 @@ fn normalize_wparse_release(
         repos.push(WparseRepoConfig {
             name,
             group,
+            mode,
             provider,
             repo,
             token: normalize_optional(item.token),
@@ -1835,6 +1889,7 @@ fn normalize_wparse_release(
         tag_cache_seconds,
         allow_manual_tag,
         max_targets,
+        git_proxy_base,
         repos,
     })
 }
@@ -2207,10 +2262,12 @@ cos_bucket = "github-1347593047"
             tag_cache_seconds: None,
             allow_manual_tag: Some(true),
             max_targets: None,
+            git_proxy_base: Some("https://wp-git.example.test".into()),
             repos: vec![
                 RawWparseRepo {
                     name: "wparse-rules".into(),
                     group: "MODELS".into(),
+                    mode: None,
                     provider: "CNB".into(),
                     repo: "https://cnb.cool/dy-sec/jingang-cust/wist/wp-rules.git".into(),
                     token: Some("${SEC_TEST_TOKEN}".into()),
@@ -2219,6 +2276,7 @@ cos_bucket = "github-1347593047"
                 RawWparseRepo {
                     name: "wparse-infra".into(),
                     group: "infra".into(),
+                    mode: None,
                     provider: "cnb".into(),
                     repo: "dy-sec/jingang-cust/wist/wp-infra".into(),
                     token: None,
@@ -2232,6 +2290,11 @@ cos_bucket = "github-1347593047"
         assert_eq!(config.repos.len(), 2);
         assert_eq!(config.repos[0].name, "wparse-rules");
         assert_eq!(config.repos[0].group, "models");
+        assert_eq!(config.repos[0].mode, None);
+        assert_eq!(
+            config.git_proxy_base.as_deref(),
+            Some("https://wp-git.example.test")
+        );
         assert_eq!(config.repos[0].provider, TagProviderKind::Cnb);
         // 完整 URL / `.git` 后缀都被归一成 API slug。
         assert_eq!(config.repos[0].repo, "dy-sec/jingang-cust/wist/wp-rules");
@@ -2244,6 +2307,7 @@ cos_bucket = "github-1347593047"
         let repo = || RawWparseRepo {
             name: "wparse-rules".into(),
             group: "models".into(),
+            mode: None,
             provider: "cnb".into(),
             repo: "a/b".into(),
             token: None,
@@ -2263,6 +2327,7 @@ cos_bucket = "github-1347593047"
         let repo = |name: &str| RawWparseRepo {
             name: name.into(),
             group: "models".into(),
+            mode: None,
             provider: "cnb".into(),
             repo: "a/b".into(),
             token: None,
@@ -2279,10 +2344,64 @@ cos_bucket = "github-1347593047"
     }
 
     #[test]
+    fn allows_mode_specific_infra_repos_in_one_group() {
+        let repo = |name: &str, mode: Option<&str>| RawWparseRepo {
+            name: name.into(),
+            group: "infra".into(),
+            mode: mode.map(str::to_string),
+            provider: "cnb".into(),
+            repo: "a/b".into(),
+            token: None,
+            tags_limit: None,
+        };
+        let config = normalize_wparse_release(RawWparseReleaseConfig {
+            repos: vec![
+                repo("wparse-infra", Some("self")),
+                repo("wparse-infra-platform", Some("platform")),
+            ],
+            ..Default::default()
+        })
+        .expect("self and platform infra repos may share the infra group");
+        assert_eq!(config.repos[0].mode.as_deref(), Some("self"));
+        assert_eq!(config.repos[1].mode.as_deref(), Some("platform"));
+        // 同组同模式（含都省略 mode）仍然重复。
+        assert!(
+            normalize_wparse_release(RawWparseReleaseConfig {
+                repos: vec![
+                    repo("wparse-infra", Some("platform")),
+                    repo("wparse-infra-2", Some("platform")),
+                ],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        // 通用 repo 与按模式的 repo 不能共存。
+        assert!(
+            normalize_wparse_release(RawWparseReleaseConfig {
+                repos: vec![
+                    repo("wparse-infra", None),
+                    repo("wparse-infra-platform", Some("platform")),
+                ],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        // 模式必须是 platform / self。
+        assert!(
+            normalize_wparse_release(RawWparseReleaseConfig {
+                repos: vec![repo("wparse-infra", Some("hybrid"))],
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn rejects_unknown_group_or_provider() {
         let repo = |group: &str, provider: &str| RawWparseRepo {
             name: "wparse-rules".into(),
             group: group.into(),
+            mode: None,
             provider: provider.into(),
             repo: "a/b".into(),
             token: None,
@@ -2305,6 +2424,7 @@ cos_bucket = "github-1347593047"
         let repo = |provider: &str, repo: &str| RawWparseRepo {
             name: "wparse-rules".into(),
             group: "models".into(),
+            mode: None,
             provider: provider.into(),
             repo: repo.into(),
             token: None,
@@ -2344,6 +2464,7 @@ cos_bucket = "github-1347593047"
             repos: vec![RawWparseRepo {
                 name: "wparse-rules".into(),
                 group: "models".into(),
+                mode: None,
                 provider: "manual".into(),
                 repo: "dy-sec/jingang-cust/wist/wp-rules".into(),
                 token: None,
@@ -2380,6 +2501,7 @@ cos_bucket = "github-1347593047"
         let repo = WparseRepoConfig {
             name: "wparse-rules".into(),
             group: "models".into(),
+            mode: None,
             provider: TagProviderKind::Cnb,
             repo: "a/b".into(),
             token: Some("super-secret".into()),

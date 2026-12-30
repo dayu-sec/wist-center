@@ -4,6 +4,8 @@
 # 由中心自动生成：装 gops / gx（取中心最新发布制品）→ git clone 部署工程（模板仓库）
 # → prj import gateway-stack → sys localize → run download → run start
 # → 装宿主侧 wist-gwlinkd（把本网关接入中心）。
+# 部署模式在安装时决定（GATEWAY_MODE=platform|self，可用环境变量覆盖），写入网关配置
+# `[deployment] mode`，并选出对应的 WPARSE_PROJECT_INFRA_REPO。
 set -euo pipefail
 
 CENTER_URL='__CENTER_URL__'
@@ -12,6 +14,13 @@ GATEWAY_ID='__GATEWAY_ID__'
 # GATEWAY_PRJ_TPL_REPO，可在 ops-prj 的 sys_value.yml 覆盖）。
 PROJECT_REPO='__PRJ_REPO__'
 PROJECT_NAME='__PROJECT_NAME__'
+# 网关部署模式：platform（平台模式，运营平台管理）/ self（自建模式，客户管理）。
+# 安装时决定，写入 values/.../sys_value.yml → localize 渲染进 configs/gateway/wist-gateway.toml。
+# 运行时可用环境变量 GATEWAY_MODE=platform/self 覆盖。
+GATEWAY_MODE_DEFAULT='__GATEWAY_MODE__'
+GATEWAY_MODELS_REPO='__MODELS_REPO__'
+GATEWAY_INFRA_REPO_SELF='__INFRA_REPO_SELF__'
+GATEWAY_INFRA_REPO_PLATFORM='__INFRA_REPO_PLATFORM__'
 # 宿主工具目录：gops / gx 必须落在**服务能看到的 PATH** 里 —— gwlinkd 是系统服务
 # （systemd / launchd 默认 PATH 只有系统目录），它派生 `gops`，`gops` 再派生 `gx run localize`。
 # 系统作用域固定以 root 运行，所以默认落 `/usr/local/bin`（root 可写、本就在服务 PATH 里，
@@ -270,6 +279,30 @@ set_value() {
   fi
 }
 set_value "$VALUES_FILE" WEB_DOMAIN "$GATEWAY_DOMAIN"
+
+# 部署模式在安装时确定：值写入 values，localize 烘进网关配置文件的 [deployment] mode。
+GATEWAY_MODE="${GATEWAY_MODE:-$GATEWAY_MODE_DEFAULT}"
+case "${GATEWAY_MODE}" in
+  platform|self) ;;
+  *)
+    echo "部署模式不合法：GATEWAY_MODE=${GATEWAY_MODE}（只接受 platform / self）" >&2
+    exit 1
+    ;;
+esac
+log "网关部署模式：${GATEWAY_MODE}"
+set_value "$VALUES_FILE" GATEWAY_MODE "${GATEWAY_MODE}"
+if [ -n "$GATEWAY_MODELS_REPO" ]; then
+  set_value "$VALUES_FILE" WPARSE_PROJECT_MODELS_REPO "$GATEWAY_MODELS_REPO"
+fi
+GATEWAY_INFRA_REPO=''
+if [ "${GATEWAY_MODE}" = "platform" ]; then
+  GATEWAY_INFRA_REPO="$GATEWAY_INFRA_REPO_PLATFORM"
+else
+  GATEWAY_INFRA_REPO="$GATEWAY_INFRA_REPO_SELF"
+fi
+if [ -n "$GATEWAY_INFRA_REPO" ]; then
+  set_value "$VALUES_FILE" WPARSE_PROJECT_INFRA_REPO "$GATEWAY_INFRA_REPO"
+fi
 
 # gwlinkd（宿主接入器）的接入面走同一份现场值 —— localize 会渲染进主配置（交付物），
 # 而**现场选择**（中心地址 / 网关标识 / 中心信任锚）由 scripts/init-gwlinkd-pub.sh 按缺补齐到

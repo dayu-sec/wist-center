@@ -743,6 +743,7 @@ mod tests {
             gops_version: Some("2.4.0".to_string()),
             gx_version: Some("0.17.0".to_string()),
             gwlinkd_version: Some("0.16.0".to_string()),
+            deployment_mode: None,
             status: status.to_string(),
             health: health.to_string(),
             memory_bytes: Some(536_870_912),

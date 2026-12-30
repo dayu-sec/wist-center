@@ -3625,6 +3625,7 @@ fn gateway_runtime_status(stored: &StoredGateway) -> GatewayRuntimeStatus {
         gops_version: stored.gops_version.clone(),
         gx_version: stored.gx_version.clone(),
         gwlinkd_version: stored.gwlinkd_version.clone(),
+        deployment_mode: stored.deployment_mode.clone(),
         // 注意：`status` 已在上面按新鲜度归一，这里不再回退原始字符串。
         health: stored
             .health
@@ -4274,6 +4275,7 @@ mod tests {
                 gops_version: None,
                 gx_version: None,
                 gwlinkd_version: None,
+                deployment_mode: None,
                 status: "online".to_string(),
                 health: "ok".to_string(),
                 memory_bytes: None,
@@ -4865,6 +4867,7 @@ mod tests {
                     gops_version: None,
                     gx_version: None,
                     gwlinkd_version: None,
+                    deployment_mode: None,
                     status: "online".to_string(),
                     health: "ok".to_string(),
                     memory_bytes: None,
@@ -5000,6 +5003,7 @@ mod tests {
                     gops_version: None,
                     gx_version: None,
                     gwlinkd_version: None,
+                    deployment_mode: None,
                     status: "online".to_string(),
                     health: "healthy".to_string(),
                     memory_bytes: None,

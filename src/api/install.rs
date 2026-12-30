@@ -5,7 +5,9 @@
 //   a) 下载并安装 center 最新的 gops / gx 包；
 //   b) `git clone` 部署工程仓库（不再用 `gops prj new` 现生成）；
 //   c) `gops prj import` 导入最新 gateway-stack 包；
-//   c.1) 设定网关对外域名 `WEB_DOMAIN`（全新安装必需：站点证书 SAN + 网关 public_base_url 的 host）；
+//   c.1) 设定网关对外域名 `WEB_DOMAIN`（全新安装必需：站点证书 SAN + 网关 public_base_url 的 host）
+//        与部署模式 `GATEWAY_MODE`（platform/self，写入网关配置 `[deployment] mode`），并按模式写入
+//       对应的 `WPARSE_PROJECT_INFRA_REPO`（自建 = WP_INFRA_REPO_URL，平台 = PLATFORM_INFRA_REPO_URL）；
 //   d) `gops sys localize`；
 //   e) `gops run download`；
 //   f) `gops run start`；
@@ -21,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use crate::config::{CenterConfig, TagProviderKind, WparseRepoConfig};
 use crate::infra::{ReleasePackageRecord, group_release_packages, normalize_version, sha256_hex};
 
 use super::{
@@ -45,7 +48,10 @@ const STACK_COMPONENT: &str = "wist-gateway-stack";
 /// **可选**：未发布时脚本仍生成，只是跳过这一步并明确提示（不阻塞网关本体安装）。
 const GWLINKD_COMPONENT: &str = "wist-gwlinkd";
 
-/// 脚本安装查询参数：`gateway_id` + 一次性 `token`（+ 可选 `domain`）。
+/// 脚本安装默认部署模式：自建模式（客户管理）。
+const DEFAULT_GATEWAY_MODE: &str = "self";
+
+/// 脚本安装查询参数：`gateway_id` + 一次性 `token`（+ 可选 `domain` / `mode`）。
 #[derive(serde::Deserialize)]
 pub struct InstallScriptQueryParams {
     pub gateway_id: String,
@@ -54,6 +60,79 @@ pub struct InstallScriptQueryParams {
     /// 网关对外域名（`WEB_DOMAIN`）：全新安装必须先设定；可在这里预置，否则脚本运行时再解析。
     #[serde(default)]
     pub domain: Option<String>,
+    /// 网关部署模式：`platform`（平台模式，运营平台管理）/ `self`（自建模式，客户管理）。
+    /// 缺省 `self`；安装脚本也接受运行时环境变量 `GATEWAY_MODE=platform|self` 覆盖。
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// 安装脚本要写入 Gateway `values/sys_value.yml` 的 project_remote 仓库地址。
+#[derive(Debug, Default)]
+struct InstallGatewayRepos {
+    models: Option<String>,
+    infra_self: Option<String>,
+    infra_platform: Option<String>,
+}
+
+/// 校验并归一查询参数里的部署模式。
+#[allow(clippy::result_large_err)]
+fn parse_gateway_mode(raw: Option<&str>) -> Result<&'static str, Response> {
+    match raw.map(str::trim).unwrap_or("") {
+        "" => Ok(DEFAULT_GATEWAY_MODE),
+        "platform" => Ok("platform"),
+        "self" => Ok("self"),
+        other => Err(ApiError::bad_request(
+            super::codes::INVALID_REQUEST_BODY,
+            format!("mode must be `platform` or `self`, got {other:?}"),
+        )
+        .into_response()),
+    }
+}
+
+/// 把 `[wparse_release]` 里对应 group/mode 的 repo 拼成 Gateway 可拉取的 Git Proxy 地址。
+fn gateway_repo_url(base: Option<&str>, repo: Option<&WparseRepoConfig>) -> Option<String> {
+    let base = base?.trim().trim_end_matches('/');
+    let repo = repo?;
+    if base.is_empty() || repo.provider == TagProviderKind::Manual {
+        return None;
+    }
+    let slug = repo.repo.trim().trim_start_matches('/');
+    if slug.is_empty() {
+        return None;
+    }
+    Some(format!("{base}/{slug}"))
+}
+
+fn install_gateway_repos(config: &CenterConfig) -> InstallGatewayRepos {
+    let release = &config.wparse_release;
+    let base = release.git_proxy_base.as_deref();
+    let models_repo = release
+        .repos
+        .iter()
+        .find(|repo| repo.group == "models" && repo.mode.is_none())
+        .or_else(|| release.repos.iter().find(|repo| repo.group == "models"));
+    let infra_for = |mode: &str| {
+        release
+            .repos
+            .iter()
+            .find(|repo| repo.group == "infra" && repo.mode.as_deref() == Some(mode))
+    };
+    let generic_infra = release
+        .repos
+        .iter()
+        .find(|repo| repo.group == "infra" && repo.mode.is_none());
+    // 单边配置（例如只有自建 infra 仓）时，另一种模式回落到已配置的那个，不留下空仓库地址。
+    let self_infra = infra_for("self")
+        .or(generic_infra)
+        .or_else(|| infra_for("platform"));
+    let platform_infra = infra_for("platform")
+        .or(generic_infra)
+        .or_else(|| infra_for("self"));
+    InstallGatewayRepos {
+        models: gateway_repo_url(base, models_repo),
+        infra_self: gateway_repo_url(base, self_infra),
+        infra_platform: gateway_repo_url(base, platform_infra),
+    }
 }
 
 /// 生成「全量安装」命令（放进安装指引，供 admin 页面展示/复制）。
@@ -94,6 +173,10 @@ pub async fn get_gateway_install_all(
     .await
     {
         Ok(value) => value,
+        Err(response) => return response,
+    };
+    let mode = match parse_gateway_mode(params.mode.as_deref()) {
+        Ok(mode) => mode,
         Err(response) => return response,
     };
 
@@ -137,6 +220,7 @@ pub async fn get_gateway_install_all(
         Err(response) => return response,
     };
 
+    let gateway_repos = install_gateway_repos(&state.config);
     let script = render_install_all_script(
         state.config.public_url.trim_end_matches('/'),
         &state.config.gateway_project_repo,
@@ -146,6 +230,8 @@ pub async fn get_gateway_install_all(
         &stack,
         gwlinkd.as_ref(),
         sanitize_domain(params.domain.as_deref()),
+        mode,
+        &gateway_repos,
         state.config.ca_cert.clone(),
     );
     (
@@ -331,6 +417,8 @@ fn render_install_all_script(
     stack: &ReleasePackageRecord,
     gwlinkd: Option<&ReleasePackageRecord>,
     domain: Option<String>,
+    mode: &str,
+    repos: &InstallGatewayRepos,
     ca_pem: Option<String>,
 ) -> String {
     let stack_url = stack
@@ -363,6 +451,19 @@ fn render_install_all_script(
         .replace("__GWLINKD_SHA_CASE__", &gwlinkd_sha_case)
         .replace("__STACK_URL__", &shell_single_quote_escape(&stack_url))
         .replace("__DOMAIN__", domain.as_deref().unwrap_or(""))
+        .replace("__GATEWAY_MODE__", &shell_single_quote_escape(mode))
+        .replace(
+            "__MODELS_REPO__",
+            &shell_single_quote_escape(repos.models.as_deref().unwrap_or("")),
+        )
+        .replace(
+            "__INFRA_REPO_SELF__",
+            &shell_single_quote_escape(repos.infra_self.as_deref().unwrap_or("")),
+        )
+        .replace(
+            "__INFRA_REPO_PLATFORM__",
+            &shell_single_quote_escape(repos.infra_platform.as_deref().unwrap_or("")),
+        )
         .replace("__CENTER_CA_PEM__", ca_pem.as_deref().unwrap_or(""))
 }
 

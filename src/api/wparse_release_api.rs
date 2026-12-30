@@ -47,6 +47,7 @@ pub async fn admin_list_wparse_repos(
             json!({
                 "name": repo.name,
                 "group": repo.group,
+                "mode": repo.mode,
                 "provider": repo.provider.as_str(),
                 "repo": repo.repo,
                 "tag_source": repo.provider.as_str(),
@@ -114,6 +115,7 @@ pub async fn admin_list_wparse_tags(
         Ok(list) => Json(json!({
             "name": repo.name,
             "group": repo.group,
+            "mode": repo.mode,
             "repo": repo.repo,
             "provider": repo.provider.as_str(),
             "source": list.source,
@@ -186,6 +188,44 @@ pub async fn admin_publish_wparse_release(
         Ok(targets) => targets,
         Err(response) => return response,
     };
+    // 部署模式匹配：带 `mode` 的入口（如 infra 的 self / platform 仓库）只允许发给
+    // 对应部署模式的网关；**老网关未上报模式时按自建（self）处理**，保持升级兼容。
+    if let Some(required_mode) = repo.mode.as_deref() {
+        let mut mismatches = Vec::new();
+        for gateway_id in &targets {
+            let stored = match state.store.get_gateway(gateway_id).await {
+                Ok(stored) => stored,
+                Err(err) => {
+                    return ApiError::internal(
+                        codes::GATEWAY_STORE_UNAVAILABLE,
+                        "failed to load gateway store",
+                        err.display_chain(),
+                    )
+                    .into_response();
+                }
+            };
+            let Some(stored) = stored else {
+                // 不存在的网关交给 ensure_gateway_dispatchable 给出统一的 not_found。
+                continue;
+            };
+            if let Some(mismatch) =
+                gateway_mode_mismatch(gateway_id, stored.deployment_mode.as_deref(), required_mode)
+            {
+                mismatches.push(mismatch);
+            }
+        }
+        if !mismatches.is_empty() {
+            mismatches.sort();
+            return ApiError::bad_request(
+                codes::WPARSE_RELEASE_MODE_MISMATCH,
+                format!(
+                    "repo {name} targets deployment mode `{required_mode}`, but these gateways do not match: {}",
+                    mismatches.join(", ")
+                ),
+            )
+            .into_response();
+        }
+    }
     for gateway_id in &targets {
         if let Some(response) = ensure_gateway_dispatchable(&state, gateway_id).await {
             return response;
@@ -316,6 +356,20 @@ pub async fn admin_publish_wparse_release(
         .into_response()
 }
 
+/// 校验单台网关的部署模式是否与入口要求的模式一致。
+///
+/// 老网关没有上报 `deployment_mode` → 按自建模式（`self`）处理；仅当入口要求 `platform`
+/// 时才会因模式未知而不匹配。
+/// 返回值：`None` = 匹配；`Some(...)` = 不匹配的说明（统一按 gateway_id 排序后报错）。
+fn gateway_mode_mismatch(gateway_id: &str, actual: Option<&str>, required: &str) -> Option<String> {
+    let actual = actual.unwrap_or("self");
+    if actual == required {
+        None
+    } else {
+        Some(format!("{gateway_id} (mode={actual})"))
+    }
+}
+
 fn find_repo<'a>(state: &'a ApiState, name: &str) -> Option<&'a WparseRepoConfig> {
     state
         .config
@@ -394,6 +448,19 @@ mod tests {
     #[test]
     fn rejects_too_many_targets() {
         assert!(normalize_targets(&["a".into(), "b".into()], 1).is_err());
+    }
+
+    #[test]
+    fn matches_gateway_deployment_mode_against_repo_mode() {
+        assert_eq!(
+            gateway_mode_mismatch("gw-1", Some("platform"), "platform"),
+            None
+        );
+        assert_eq!(gateway_mode_mismatch("gw-1", Some("self"), "self"), None);
+        assert!(gateway_mode_mismatch("gw-1", Some("self"), "platform").is_some());
+        // 老网关未上报模式：默认按自建处理。
+        assert_eq!(gateway_mode_mismatch("gw-1", None, "self"), None);
+        assert!(gateway_mode_mismatch("gw-1", None, "platform").is_some());
     }
 
     #[test]

@@ -98,7 +98,7 @@ object_storage_secret_key = ""
 # cos_prefix = "wist-agentd"               # 缺省取 github_repo 的末段
 # cos_region = "ap-hongkong"              # 可留空：解析器按候选区逐个探测
 
-# 规则 / 配置发布入口（`wparse-rules` / `wparse-infra`）。
+# 规则 / 配置发布入口（`wparse-rules` / `wparse-infra` / `wparse-infra-platform`）。
 # 开发态默认关闭；要试 tag 候选 / 发布时打开并按下面示例补 repo。
 # 发布与其它组件同一道审批：publish 只建 `draft` 计划，批准后才入队（需要 PG）。
 [wparse_release]
@@ -106,12 +106,31 @@ enabled = false
 tag_cache_seconds = 60
 allow_manual_tag = false
 max_targets = 20
+# git_proxy_base = "https://wp-git.example.com:18082"
 #
 # [[wparse_release.repos]]
 # name = "wparse-rules"
 # group = "models"
 # provider = "cnb"
 # repo = "dy-sec/jingang-cust/wist/wp-rules"
+# token = "${SEC_WP_GIT_PUB_TOKEN}"
+# tags_limit = 100
+#
+# [[wparse_release.repos]]
+# name = "wparse-infra"
+# group = "infra"
+# mode = "self"
+# provider = "cnb"
+# repo = "dy-sec/jingang-cust/wist/wp-infra"
+# token = "${SEC_WP_GIT_PUB_TOKEN}"
+# tags_limit = 100
+#
+# [[wparse_release.repos]]
+# name = "wparse-infra-platform"
+# group = "infra"
+# mode = "platform"
+# provider = "cnb"
+# repo = "dy-sec/jingang-cust/wist/wp-infra-platform"
 # token = "${SEC_WP_GIT_PUB_TOKEN}"
 # tags_limit = 100
 

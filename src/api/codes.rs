@@ -209,6 +209,7 @@ codes! {
     WPARSE_PROXY_TOKEN_NOT_FOUND => "wparse_proxy_token_not_found",
     WPARSE_PROXY_UNAVAILABLE => "wparse_proxy_unavailable",
     WPARSE_RELEASE_DISABLED => "wparse_release_disabled",
+    WPARSE_RELEASE_MODE_MISMATCH => "wparse_release_mode_mismatch",
     WPARSE_RELEASE_TARGETS_INVALID => "wparse_release_targets_invalid",
     WPARSE_REPO_NOT_FOUND => "wparse_repo_not_found",
     WPARSE_TAG_INVALID => "wparse_tag_invalid",

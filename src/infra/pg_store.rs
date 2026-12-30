@@ -80,6 +80,7 @@ struct GatewayRow {
     gops_version: Option<String>,
     gx_version: Option<String>,
     gwlinkd_version: Option<String>,
+    deployment_mode: Option<String>,
     status: Option<String>,
     health: Option<String>,
     memory_bytes: Option<i64>,
@@ -196,6 +197,7 @@ impl GatewayRow {
             gops_version: self.gops_version,
             gx_version: self.gx_version,
             gwlinkd_version: self.gwlinkd_version,
+            deployment_mode: self.deployment_mode,
             status: self.status,
             health: self.health,
             memory_bytes: self.memory_bytes,
@@ -342,7 +344,7 @@ const GATEWAY_COLUMNS: &str = "gateway_id, instance_id, credential_token_hash, \
                                credential_status, credential_expires_at, \
                                previous_credential_token_hash, previous_credential_valid_until, \
                                link_token_hash, \
-                               link_token_expires_at, version, gops_version, gx_version, gwlinkd_version, status, health, memory_bytes, cpu_percent, \
+                               link_token_expires_at, version, gops_version, gx_version, gwlinkd_version, deployment_mode, status, health, memory_bytes, cpu_percent, \
                                public_base_url, \
                                uptime_seconds, agent_count, online_agents, offline_agents, last_seen_lag_seconds, \
                                store_bytes, ingest_accepted_total, ingest_rejected_total, last_ingest_at, \
@@ -440,6 +442,7 @@ impl Store for PgStore {
             "UPDATE gateways \
              SET instance_id = $2, version = $3, gops_version = $26, gx_version = $27, \
                  gwlinkd_version = $28, \
+                 deployment_mode = COALESCE($29, deployment_mode), \
                  status = $4, health = $5, \
                  memory_bytes = $6, cpu_percent = $7, \
                  public_base_url = COALESCE($25, public_base_url), \
@@ -488,6 +491,7 @@ impl Store for PgStore {
         .bind(update.gops_version.as_deref())
         .bind(update.gx_version.as_deref())
         .bind(update.gwlinkd_version.as_deref())
+        .bind(update.deployment_mode.as_deref())
         .execute(&self.pool)
         .await
         .source_raw_err(StoreReason::Sql, "upsert gateway status")?;
@@ -2743,6 +2747,7 @@ mod tests {
                 gops_version: None,
                 gx_version: None,
                 gwlinkd_version: Some("0.16.1".to_string()),
+                deployment_mode: None,
                 status: "online".to_string(),
                 health: "healthy".to_string(),
                 memory_bytes: Some(1_073_741_824),

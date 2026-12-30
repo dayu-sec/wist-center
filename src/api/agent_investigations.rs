@@ -1866,6 +1866,7 @@ mod tests {
                 gops_version: None,
                 gx_version: None,
                 gwlinkd_version: Some("0.21.0".to_string()),
+                deployment_mode: None,
                 status: "online".to_string(),
                 health: "ok".to_string(),
                 memory_bytes: None,

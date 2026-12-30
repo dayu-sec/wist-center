@@ -223,7 +223,7 @@ URL (`/open/v1/download/...?storage=…`) is used instead and the release downlo
 the Hub bearer token only for URLs under the configured Hub base (never to third-party presigned
 URLs).
 
-### Rule / config publish entries (`wparse-rules` / `wparse-infra`)
+### Rule / config publish entries (`wparse-rules` / `wparse-infra` / `wparse-infra-platform`)
 
 Two admin entries read a repo's tag list and publish a selected tag through the **same**
 `gateway_commands` queue used by the wparse-proxy. gwlinkd's `wparse_relay` executes it with no
@@ -251,6 +251,8 @@ tag_cache_seconds = 60
 # false = the page may only pick a tag from the list.
 allow_manual_tag = false
 max_targets = 20
+# Git Proxy base URL reachable from gateways (used by install-all to build WPARSE_PROJECT_*_REPO).
+git_proxy_base = "https://wp-git.example.com:18082"
 
 [[wparse_release.repos]]
 name = "wparse-rules"          # fixed route segment used by the UI
@@ -263,11 +265,27 @@ tags_limit = 100
 [[wparse_release.repos]]
 name = "wparse-infra"
 group = "infra"
+mode = "self"                  # self (customer-managed) | platform (operations platform)
 provider = "cnb"
 repo = "dy-sec/jingang-cust/wist/wp-infra"
 token = "${SEC_WP_GIT_PUB_TOKEN}"
 tags_limit = 100
+
+[[wparse_release.repos]]
+name = "wparse-infra-platform"
+group = "infra"
+mode = "platform"
+provider = "cnb"
+repo = "dy-sec/jingang-cust/wist/wp-infra-platform"
+token = "${SEC_WP_GIT_PUB_TOKEN}"
+tags_limit = 100
 ```
+
+A `group` may contain multiple repos only when each one names a distinct `mode` (`self` / `platform`).
+In that case the gateway deployment mode decides which infra repo an `install-all` install pulls
+(`/api/v1/gateway/install-all?gateway_id=..&token=..&mode=platform|self`, default `self`).
+When publishing, target gateways must match the repo's `mode`; gateways that have not reported a
+`deployment_mode` (older gateway / gwlinkd) are treated as `self`.
 
 The tag list is read-only and works even when `[wparse_proxy].enabled = false`; publishing requires
 both `[wparse_release].enabled` and an active wparse-proxy (PostgreSQL). Tokens are never returned by

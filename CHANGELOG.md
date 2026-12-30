@@ -5,6 +5,25 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.70.0-alpha] - 2026-12-30
+
+### 新增
+
+- Gateway 部署模式（`self` / `platform`）与平台 infra 发布支持：`[wparse_release.repos]`
+  新增可选 `mode`，同一 `group` 可按模式分别配置自建 / 平台仓库；`wparse_release.git_proxy_base`
+  用于生成安装脚本中的 Gateway 可拉取仓库地址。
+- 网关全量安装支持 `mode`：`GET /api/v1/gateway/install-all?...&mode=platform|self`
+  （缺省 `self`）将 `GATEWAY_MODE` 与对应 `WPARSE_PROJECT_INFRA_REPO` 写入部署工程现场值。
+- 网关状态上报与运行态视图新增 `deployment_mode`：`gateways` 表新增列并持久化，
+  状态接口返回该字段。
+- 发布 `wparse-release` 时按 repo `mode` 匹配目标网关；未上报模式的老网关按自建（`self`）
+  处理，不匹配时拒绝并返回 `wparse_release_mode_mismatch`。
+
+### 升级注意
+
+- 依赖 `wist-control` 0.29.1（含 `deployment_mode` 可选字段），与新版 `wist-gateway` /
+  `wist-gwlinkd` 配合使用。
+
 ## [0.69.0-alpha] - 2026-12-29
 
 ### 新增

@@ -97,6 +97,11 @@ enabled = false
 tag_cache_seconds = 60
 allow_manual_tag = false
 max_targets = 20
+# Git Proxy 的网关可达基址（install-all 脚本据此拼 WPARSE_PROJECT_*_REPO）；留空 = 不自动注入。
+# git_proxy_base = "https://wp-git.example.com:18082"
+#
+# 同一个 group 可以配多个 repo，但必须分别绑定不同部署模式（mode = platform | self）；
+# 省略 mode = 通用仓库（只能配一个）。
 #
 # [[wparse_release.repos]]
 # name = "wparse-rules"
@@ -109,8 +114,18 @@ max_targets = 20
 # [[wparse_release.repos]]
 # name = "wparse-infra"
 # group = "infra"
+# mode = "self"
 # provider = "cnb"
 # repo = "dy-sec/jingang-cust/wist/wp-infra"
+# token = "${SEC_WP_GIT_PUB_TOKEN}"
+# tags_limit = 100
+#
+# [[wparse_release.repos]]
+# name = "wparse-infra-platform"
+# group = "infra"
+# mode = "platform"
+# provider = "cnb"
+# repo = "dy-sec/jingang-cust/wist/wp-infra-platform"
 # token = "${SEC_WP_GIT_PUB_TOKEN}"
 # tags_limit = 100
 

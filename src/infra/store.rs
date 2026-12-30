@@ -579,6 +579,9 @@ pub struct StoredGateway {
     /// gwlinkd（宿主侧常驻）**自身**版本（与上面 `version` 分开：那是网关容器的）。
     #[serde(default)]
     pub gwlinkd_version: Option<String>,
+    /// 网关部署模式（`platform` / `self`）；老网关未上报 → None。
+    #[serde(default)]
+    pub deployment_mode: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -711,6 +714,7 @@ impl StoredGateway {
             gops_version: None,
             gx_version: None,
             gwlinkd_version: None,
+            deployment_mode: None,
             status: None,
             health: None,
             memory_bytes: None,
@@ -794,6 +798,8 @@ pub struct GatewayStatusUpdate {
     pub gx_version: Option<String>,
     /// gwlinkd（宿主侧常驻）自身版本；老 gwlinkd 不带 → None。
     pub gwlinkd_version: Option<String>,
+    /// 网关部署模式（`platform` / `self`）；老网关不带 → None。
+    pub deployment_mode: Option<String>,
     pub status: String,
     pub health: String,
     pub memory_bytes: Option<i64>,
@@ -2756,6 +2762,10 @@ impl Store for FileStore {
                     stored.gops_version = update.gops_version.clone();
                     stored.gx_version = update.gx_version.clone();
                     stored.gwlinkd_version = update.gwlinkd_version.clone();
+                    // 只在非空时覆盖：老网关 / 老 gwlinkd 不带模式，不应把已报的模式抹掉。
+                    if let Some(mode) = update.deployment_mode.clone() {
+                        stored.deployment_mode = Some(mode);
+                    }
                     stored.status = Some(update.status.clone());
                     stored.health = Some(update.health.clone());
                     stored.memory_bytes = update.memory_bytes;
@@ -3514,6 +3524,7 @@ mod tests {
             gops_version: None,
             gx_version: None,
             gwlinkd_version: None,
+            deployment_mode: None,
             status: status.to_string(),
             health: "ok".to_string(),
             memory_bytes: None,
@@ -3911,6 +3922,7 @@ mod tests {
                 gops_version: None,
                 gx_version: None,
                 gwlinkd_version: None,
+                deployment_mode: None,
                 status: "online".to_string(),
                 health: "ok".to_string(),
                 memory_bytes: None,
@@ -3985,6 +3997,60 @@ mod tests {
             stored.public_base_url.as_deref(),
             Some("https://new.example.com")
         );
+
+        let _ = fs::remove_file(path);
+    }
+
+    /// 网关部署模式：上报后落库；老网关不带（None）时保留已落值，带新值时覆盖。
+    #[tokio::test]
+    async fn gateway_deployment_mode_set_then_preserved_and_overwritten() {
+        fn update(gateway_id: &str, deployment_mode: Option<&str>) -> GatewayStatusUpdate {
+            GatewayStatusUpdate {
+                deployment_mode: deployment_mode.map(str::to_string),
+                ..status_update(gateway_id, "online")
+            }
+        }
+
+        let path = test_store_path();
+        let store = FileStore::new(&path);
+        store.create_gateway("gw-mode", "link-x").expect("create");
+
+        store
+            .upsert_gateway_status(&update("gw-mode", Some("platform")))
+            .await
+            .expect("upsert platform");
+        let stored = store
+            .get_gateway("gw-mode")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(stored.deployment_mode.as_deref(), Some("platform"));
+
+        store
+            .upsert_gateway_status(&update("gw-mode", None))
+            .await
+            .expect("upsert without mode");
+        let stored = store
+            .get_gateway("gw-mode")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            stored.deployment_mode.as_deref(),
+            Some("platform"),
+            "None 不该抹掉已上报的模式"
+        );
+
+        store
+            .upsert_gateway_status(&update("gw-mode", Some("self")))
+            .await
+            .expect("upsert self");
+        let stored = store
+            .get_gateway("gw-mode")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(stored.deployment_mode.as_deref(), Some("self"));
 
         let _ = fs::remove_file(path);
     }
