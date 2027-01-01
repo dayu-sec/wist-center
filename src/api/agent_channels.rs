@@ -8,6 +8,7 @@
 //! | 自检 | `gateway.agent-self-check` | `/api/v1/gateway/agents/{id}/self-check` | 证据 `agent_diagnose_report` |
 //! | 限时观测 | `gateway.agent-watch-flow` | `…/watch-flows` | 流记录 + 证据 `watch_flow_report` |
 //! | 事实抽取 | `gateway.agent-fact-extract` | `…/facts/extract` | Atlas 扩展事实（DSNAP） |
+//! | 发现快照立即重采 | `gateway.agent-fact-refresh` | `…/fact-refresh` | 复用 agentd `refresh_facts`，重报一帧 DSNAP |
 
 use axum::{
     Json,
@@ -23,7 +24,8 @@ use super::{
     admin_auth::require_admin_bearer,
     codes,
     commands::{
-        AGENT_FACT_EXTRACT_KIND, AGENT_SELF_CHECK_KIND, AGENT_WATCH_FLOW_KIND, create_and_dispatch,
+        AGENT_FACT_EXTRACT_KIND, AGENT_FACT_REFRESH_KIND, AGENT_SELF_CHECK_KIND,
+        AGENT_WATCH_FLOW_KIND, create_and_dispatch,
     },
     error::ApiError,
     extract::ApiJson,
@@ -59,6 +61,14 @@ pub struct LaunchExtractFactRequest {
     pub fact_kind: String,
     #[serde(default)]
     pub max_entries: Option<u32>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// 发现快照立即重采：复用 agentd 既有的 `refresh_facts`，无参数。
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchFactRefreshRequest {
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -259,6 +269,30 @@ pub async fn admin_launch_agent_fact_extract(
         "fact-extract",
         AGENT_FACT_EXTRACT_KIND,
         extra,
+        request.reason,
+    )
+    .await
+}
+
+/// `POST /api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/fact-refresh`
+///
+/// 让 Agent 立即重采事实并上送一帧发现快照（DSNAP）——复用 `refresh_facts`。
+pub async fn admin_launch_agent_fact_refresh(
+    State(state): State<ApiState>,
+    client: PeerConnectInfo,
+    headers: HeaderMap,
+    Path((gateway_id, agent_id)): Path<(String, String)>,
+    ApiJson(request): ApiJson<LaunchFactRefreshRequest>,
+) -> Response {
+    launch_admin_channel(
+        &state,
+        client,
+        &headers,
+        &gateway_id,
+        &agent_id,
+        "fact-refresh",
+        AGENT_FACT_REFRESH_KIND,
+        Map::new(),
         request.reason,
     )
     .await

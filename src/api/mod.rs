@@ -754,6 +754,11 @@ pub fn router_for(state: ApiState) -> Router {
             ),
             post(agent_channels::admin_launch_agent_fact_extract),
         )
+        // 管理面：发现快照立即重采（复用 `refresh_facts`，环回网关 gateway-plane `…/fact-refresh`）。
+        .route(
+            "/api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/fact-refresh",
+            post(agent_channels::admin_launch_agent_fact_refresh),
+        )
         // 管理面：某 gateway 生命周期转变历史
         .route(
             "/api/v1/admin/gateways/{gateway_id}/lifecycle",

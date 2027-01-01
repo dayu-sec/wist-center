@@ -55,6 +55,11 @@ pub(super) const INVESTIGATE_MIN_GWLINKD: &str = "0.22.0";
 /// 迁出通道命令（自检/观测/事实）需要 gwlinkd ≥ 0.28.0：它才知道这三个 wire kind。
 pub(super) const AGENT_CHANNELS_MIN_GWLINKD: &str =
     wist_contracts::agent_channel::AGENT_CHANNELS_MIN_GWLINKD;
+/// 发现快照立即重采需要 gwlinkd ≥ 0.38.0（认识 `fact-refresh-agent` 并环回转发）。
+pub(super) const FACT_REFRESH_MIN_GWLINKD: &str = "0.38.0";
+
+/// 发现快照立即重采的调用方 kind（复用 agentd 既有的 `refresh_facts`，不进 contracts 注册表）。
+pub(crate) const AGENT_FACT_REFRESH_KIND: &str = "gateway.agent-fact-refresh";
 
 /// 中心管理面三条迁出通道的调用方 kind（词表真源在 `wist_contracts::agent_channel`）。
 pub(crate) use wist_contracts::agent_channel::{
@@ -144,6 +149,13 @@ const KINDS: &[KindSpec] = &[
         target_type: "gateway",
         requires_explicit_dispatch: true,
     },
+    // 发现快照立即重采（`refresh_facts`）：R0、无参数（payload 只带 `agent_id`）。
+    // 与迁出通道同一条搬运路径，但复用 agentd 既有的 `refresh_facts`，不进注册表。
+    KindSpec {
+        kind: AGENT_FACT_REFRESH_KIND,
+        target_type: "gateway",
+        requires_explicit_dispatch: false,
+    },
 ];
 
 /// 词表里存在、但本期**未启用**的种类（明确拒绝，而不是当成未知）。
@@ -180,6 +192,9 @@ fn wire_for_detail(kind: &str, payload: &Value) -> Result<(&'static str, Option<
     if kind == "gateway.agent-investigate" {
         return investigation_wire_for(payload);
     }
+    if kind == AGENT_FACT_REFRESH_KIND {
+        return fact_refresh_wire_for(payload);
+    }
     legacy_wire_for(kind, payload).ok_or_else(|| format!("payload does not match kind `{kind}`"))
 }
 
@@ -214,6 +229,26 @@ fn investigation_wire_for(payload: &Value) -> Result<(&'static str, Option<Strin
     Ok((
         crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
         Some(body.to_string()),
+    ))
+}
+
+/// 发现快照立即重采：payload 只有 `agent_id`（无参数）；`command_id` 在 dispatch 阶段注入。
+fn fact_refresh_wire_for(payload: &Value) -> Result<(&'static str, Option<String>), String> {
+    let object = payload
+        .as_object()
+        .ok_or_else(|| "发现快照指令 payload 必须是 JSON 对象".to_string())?;
+    let agent_id = object
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "agent_id 必须是非空字符串".to_string())?;
+    if let Some(key) = object.keys().find(|key| key.as_str() != "agent_id") {
+        return Err(format!("发现快照指令不接受参数 `{key}`"));
+    }
+    Ok((
+        crate::wparse_proxy::KIND_FACT_REFRESH_AGENT,
+        Some(json!({ "agent_id": agent_id }).to_string()),
     ))
 }
 
@@ -386,6 +421,7 @@ fn legacy_wire_for(kind: &str, payload: &Value) -> Option<(&'static str, Option<
 
 fn wire_kind_carries_command_id(wire_kind: &str) -> bool {
     wire_kind == crate::wparse_proxy::KIND_INVESTIGATE_AGENT
+        || wire_kind == crate::wparse_proxy::KIND_FACT_REFRESH_AGENT
         || wist_contracts::agent_channel::agent_channel_by_wire_kind(wire_kind).is_some()
 }
 
@@ -1415,6 +1451,7 @@ async fn dispatch_inner(
         let min_version = match wire_kind {
             crate::wparse_proxy::KIND_REPORT_AGENTS => Some(REPORT_AGENTS_MIN_GWLINKD),
             crate::wparse_proxy::KIND_INVESTIGATE_AGENT => Some(INVESTIGATE_MIN_GWLINKD),
+            crate::wparse_proxy::KIND_FACT_REFRESH_AGENT => Some(FACT_REFRESH_MIN_GWLINKD),
             _ if wist_contracts::agent_channel::agent_channel_by_wire_kind(wire_kind).is_some() => {
                 Some(AGENT_CHANNELS_MIN_GWLINKD)
             }
@@ -2369,6 +2406,29 @@ mod investigate_tests {
                 .expect_err("cross-topic param must be rejected");
             assert!(detail.contains("不适用于"), "{detail}");
         }
+    }
+
+    /// 发现快照立即重采：R0（不需显式下发）、payload 只允许 `agent_id`、wire 带 `command_id`。
+    #[test]
+    fn fact_refresh_wire_maps_and_validates() {
+        let spec = kind_spec(AGENT_FACT_REFRESH_KIND).expect("kind is dispatchable");
+        assert_eq!(spec.kind, AGENT_FACT_REFRESH_KIND);
+        assert_eq!(spec.target_type, "gateway");
+        assert!(!spec.requires_explicit_dispatch);
+        let (wire, body) = wire_for(AGENT_FACT_REFRESH_KIND, &json!({"agent_id": "agent-1"}))
+            .expect("fact-refresh wire");
+        assert_eq!(wire, crate::wparse_proxy::KIND_FACT_REFRESH_AGENT);
+        let body: Value = serde_json::from_str(body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["agent_id"], "agent-1");
+        assert!(wire_kind_carries_command_id(wire));
+        assert!(wire_for(AGENT_FACT_REFRESH_KIND, &json!({})).is_none());
+        assert!(
+            wire_for(
+                AGENT_FACT_REFRESH_KIND,
+                &json!({"agent_id": "a", "topic": "disk"})
+            )
+            .is_none()
+        );
     }
 
     /// 三条迁出通道：wire 映射保留专属字段，未知/非法 payload 直接拒绝。

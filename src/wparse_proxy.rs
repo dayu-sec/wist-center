@@ -78,6 +78,11 @@ pub const KIND_INVESTIGATE_AGENT: &str = "investigate-agent";
 pub const KIND_SELF_CHECK_AGENT: &str = wist_contracts::agent_channel::SELF_CHECK_WIRE_KIND;
 pub const KIND_WATCH_FLOW_AGENT: &str = wist_contracts::agent_channel::WATCH_FLOW_WIRE_KIND;
 pub const KIND_FACT_EXTRACT_AGENT: &str = wist_contracts::agent_channel::FACT_EXTRACT_WIRE_KIND;
+/// 命令类型：**发现快照立即重采**（gwlinkd 环回 POST 网关 gateway-plane `…/agents/{id}/fact-refresh`）。
+///
+/// 复用 agentd 早就认识的 `refresh_facts`（沿用迁出通道的搬运路径，但不在
+/// `wist_contracts::agent_channel` 注册表里）：只带 `agent_id`，`command_id` 由中心铸并透传。
+pub const KIND_FACT_REFRESH_AGENT: &str = "fact-refresh-agent";
 
 /// 入队失败：队列满（429）与存储错误（500）必须区分。
 #[derive(Debug)]
