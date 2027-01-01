@@ -5,6 +5,26 @@
 
 > 说明：0.4.0 之前未单独维护本文件；自 0.4.0 起记录。
 
+## [0.71.0-alpha] - 2027-01-02
+
+### 新增
+
+- 指令资源新增种类 `gateway.agent-fact-refresh`（R0，无需显式下发）：让指定 Agent 立即重采
+  事实并上送一帧发现快照（DSNAP）。payload 只接受 `agent_id`；wire kind `fact-refresh-agent`
+  经 `wist-gwlinkd` ≥ 0.38.0 环回网关 `POST /api/v1/gateway/agents/{agent_id}/fact-refresh`
+  （复用 agentd 既有的 `refresh_facts`），`command_id` 由中心铸并透传。
+- 管理面新增单 Agent 下发入口
+  `POST /api/v1/admin/gateways/{gateway_id}/agents/{agent_id}/fact-refresh`。
+- 轮换/生成网关接入券（`POST /api/v1/admin/gateways/{gateway_id}/link-token`）新增可选
+  `mode`（`self` / `platform`，缺省 `self`）：写入返回安装命令的 `&mode=` 参数，
+  与 `install-all` 的部署模式同口径；非法值回 400 且不签发新券。
+- `GET /api/v1/gateway/install-all` 的 OpenAPI 参数清单补 `mode`。
+
+### 升级注意
+
+- 「发现快照（立即重采）」需要 `wist-gwlinkd ≥ 0.38.0-alpha` 与
+  `wist-gateway ≥ 0.105.0-alpha`；旧 gwlinkd 会被中心的版本闸直接拒收并给出原因。
+
 ## [0.70.0-alpha] - 2026-12-30
 
 ### 新增
