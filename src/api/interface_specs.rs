@@ -496,7 +496,8 @@ pub(super) fn gateway_openapi_document(base_url: &str) -> Value {
                     "parameters": [
                         query_param("gateway_id", true, "网关 id"),
                         query_param("token", true, "一次性接入券"),
-                        optional_query("domain", "网关对外域名（WEB_DOMAIN）")
+                        optional_query("domain", "网关对外域名（WEB_DOMAIN）"),
+                        optional_query("mode", "网关部署模式（self | platform，缺省 self）")
                     ],
                     "responses": {
                         "200": string_response("安装脚本"),

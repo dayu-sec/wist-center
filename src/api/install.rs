@@ -76,7 +76,7 @@ struct InstallGatewayRepos {
 
 /// 校验并归一查询参数里的部署模式。
 #[allow(clippy::result_large_err)]
-fn parse_gateway_mode(raw: Option<&str>) -> Result<&'static str, Response> {
+pub(super) fn parse_gateway_mode(raw: Option<&str>) -> Result<&'static str, Response> {
     match raw.map(str::trim).unwrap_or("") {
         "" => Ok(DEFAULT_GATEWAY_MODE),
         "platform" => Ok("platform"),
@@ -136,13 +136,21 @@ fn install_gateway_repos(config: &CenterConfig) -> InstallGatewayRepos {
 }
 
 /// 生成「全量安装」命令（放进安装指引，供 admin 页面展示/复制）。
-/// 形如 `curl -fsSLk '<center>/api/v1/gateway/install-all?gateway_id=..&token=..' | bash`。
-pub fn build_install_all_command(public_url: &str, gateway_id: &str, link_token: &str) -> String {
+/// 形如 `curl -fsSLk '<center>/api/v1/gateway/install-all?gateway_id=..&token=..&mode=self' | bash`。
+///
+/// `mode` 只是 `self` / `platform`（调用方先过 [`parse_gateway_mode`]），直接拼进 URL。
+pub fn build_install_all_command(
+    public_url: &str,
+    gateway_id: &str,
+    link_token: &str,
+    mode: &str,
+) -> String {
     let endpoint = format!(
-        "{}/api/v1/gateway/install-all?gateway_id={}&token={}",
+        "{}/api/v1/gateway/install-all?gateway_id={}&token={}&mode={}",
         public_url.trim_end_matches('/'),
         url_encode(gateway_id),
         url_encode(link_token),
+        url_encode(mode),
     );
     // -k：新主机尚不信任中心自签 CA，脚本下载走 TLS 传输即可（端点内容由一次性 token 限定）；
     // 与网关 docker 安装命令取同一口径。

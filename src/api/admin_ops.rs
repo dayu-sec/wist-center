@@ -271,7 +271,12 @@ pub async fn admin_create_gateway_instance(
 
 /// 构造安装指引：init_url（不携带凭证）+ docker 安装命令 + 信任根挂载 + curl 验证命令。
 /// 由「生成/轮换」（link-token）端点使用；`link_token` 以明文随响应一次性交付。
-fn build_install_info(state: &ApiState, gateway_id: &str, link_token: &str) -> GatewayInstallInfo {
+fn build_install_info(
+    state: &ApiState,
+    gateway_id: &str,
+    link_token: &str,
+    mode: &str,
+) -> GatewayInstallInfo {
     let init_endpoint = format!(
         "{}/api/v1/gateway/link-upstream?gateway_id={}",
         state.config.public_url.trim_end_matches('/'),
@@ -310,6 +315,7 @@ fn build_install_info(state: &ApiState, gateway_id: &str, link_token: &str) -> G
             &state.config.public_url,
             gateway_id,
             link_token,
+            mode,
         ),
         prepare_command: super::install::build_prepare_script_command(&state.config.public_url),
         install_linkd_command: super::install::build_install_linkd_command(
@@ -320,11 +326,14 @@ fn build_install_info(state: &ApiState, gateway_id: &str, link_token: &str) -> G
     }
 }
 
-/// 轮换接入券 请求体：`requested_by` 记录操作人（审计）。
+/// 轮换接入券 请求体：`requested_by` 记录操作人（审计）；`mode` 写入安装命令的部署模式
+/// （`self` / `platform`，缺省 `self`；与 `install-all` 的 `mode` 参数同一口径）。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminRotateGatewayLinkTokenRequest {
     pub requested_by: String,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// 轮换/生成接入券 返回：新的安装指引（含一次性明文 `link_token`）+ 到期时刻。
@@ -363,6 +372,10 @@ pub async fn admin_rotate_gateway_link_token(
         )
         .into_response();
     }
+    let mode = match super::install::parse_gateway_mode(request.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(response) => return response,
+    };
     let token = match crate::infra::new_secret_token("link") {
         Ok(token) => token,
         Err(reason) => {
@@ -385,7 +398,7 @@ pub async fn admin_rotate_gateway_link_token(
         .await
     {
         Ok(true) => {
-            let install = build_install_info(&state, gateway_id, &token);
+            let install = build_install_info(&state, gateway_id, &token, mode);
             // 含一次性明文接入券 → `no-store`。
             super::error::json_no_store(AdminRotateGatewayLinkTokenReturned {
                 gateway_id: gateway_id.to_string(),
@@ -7471,6 +7484,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rotate_gateway_link_token_bakes_deployment_mode_into_install_command() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("wic-rotate-mode-{nanos}.json"));
+        let state = create_state_with_store(FileStore::new(&path));
+        let app = super::super::router_for(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/gateways/instances")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-tok")
+                    .body(Body::from(create_payload("gw-mode")))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        // 指定 platform → 安装命令的 URL 带 &mode=platform。
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/gateways/gw-mode/link-token")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-tok")
+                    .body(Body::from(r#"{"requested_by":"test","mode":"platform"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let rotated: AdminRotateGatewayLinkTokenReturned =
+            serde_json::from_slice(&body).expect("json");
+        assert!(
+            rotated
+                .install
+                .install_all_command
+                .contains("&mode=platform"),
+            "command: {}",
+            rotated.install.install_all_command
+        );
+
+        // 非法 mode → 400，不签发新券。
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/gateways/gw-mode/link-token")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-tok")
+                    .body(Body::from(r#"{"requested_by":"test","mode":"invalid"}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn rotate_gateway_link_token_replaces_and_delivers_once() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
@@ -7816,6 +7909,11 @@ mod tests {
             rotated.install.install_all_command
         );
         assert!(rotated.install.install_all_command.contains("token="));
+        assert!(
+            rotated.install.install_all_command.contains("&mode=self"),
+            "default deployment mode must be explicit in the command: {}",
+            rotated.install.install_all_command
+        );
 
         // 取脚本（正确 token）→ 200 + shell 脚本。
         let response = app
