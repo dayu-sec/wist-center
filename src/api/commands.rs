@@ -259,10 +259,17 @@ fn payload_has_probe_channel(payload: &Value) -> bool {
         || payload.get("lighthouses").is_some()
 }
 
+/// 暴露面调查派发时补上的灯塔探测通道：要投给网关的 wire body + 回显给运维的签发摘要。
+struct ExposureProbeAttachment {
+    wire_body: Option<String>,
+    view: Option<Value>,
+}
+
 /// 暴露面调查走通用 `/commands` 时，在**派发阶段、真正入队前**补齐灯塔探测通道字段：
 /// 与 Agent 详情专用入口（`admin_launch_agent_investigation`）同一口径——中心向灯塔入队许可，
 /// 再把 `probe_token` / `lighthouses[]` 随 wire payload 下发（不写回存储 payload，
 /// 否则会破坏幂等重放的 payload 比较）。调用方已显式带 probe 字段时原样不动。
+/// 回执里带上签发摘要（`view`）：与 Agent 详情入口一样，运维能看到签了哪些灯塔 / 为什么没签。
 /// 应在网关版本闸等前置校验通过后再调，避免许可白签。
 #[allow(clippy::result_large_err)]
 async fn attach_exposure_probe_channel(
@@ -270,34 +277,46 @@ async fn attach_exposure_probe_channel(
     command: &CommandRecord,
     gateway_id: &str,
     wire_body: Option<String>,
-) -> Result<Option<String>, Response> {
+) -> Result<ExposureProbeAttachment, Response> {
     if command.payload.get("topic").and_then(Value::as_str) != Some("exposure")
         || payload_has_probe_channel(&command.payload)
     {
-        return Ok(wire_body);
+        return Ok(ExposureProbeAttachment {
+            wire_body,
+            view: None,
+        });
     }
     let agent_id = command
         .payload
         .get("agent_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some((token, lighthouses)) = super::agent_investigations::exposure_light_probe_fields(
-        state, gateway_id, agent_id, "exposure",
-    )
-    .await?
-    else {
-        return Ok(wire_body);
+    let channel =
+        super::agent_investigations::exposure_light_probe_channel(state, gateway_id, agent_id)
+            .await?;
+    let Some((token, lighthouses)) = channel.fields else {
+        // 没签发（跳因在 `view` 里）：wire 原样下发，回执仍把原因带给运维。
+        return Ok(ExposureProbeAttachment {
+            wire_body,
+            view: channel.view,
+        });
     };
     let mut body: Value = wire_body
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_else(|| json!({}));
     let Some(object) = body.as_object_mut() else {
-        return Ok(wire_body);
+        return Ok(ExposureProbeAttachment {
+            wire_body,
+            view: channel.view,
+        });
     };
     object.insert("probe_token".to_string(), Value::String(token));
     object.insert("lighthouses".to_string(), Value::Array(lighthouses));
-    Ok(Some(body.to_string()))
+    Ok(ExposureProbeAttachment {
+        wire_body: Some(body.to_string()),
+        view: channel.view,
+    })
 }
 
 struct ProbeChannelFields {
@@ -613,6 +632,59 @@ impl CommandView {
     }
 }
 
+/// 指令响应体：`CommandView` + 派发时可能带上的 `light_probe` 摘要
+/// （与 Agent 详情「调查」回执同口径；未签发 / 非暴露面调查时不带这个字段）。
+fn command_view_body(
+    command: &CommandRecord,
+    targets: &[TargetCommandRecord],
+    light_probe: Option<Value>,
+) -> Value {
+    let mut body = serde_json::to_value(CommandView::from_records(command, targets))
+        .unwrap_or_else(|_| json!({}));
+    if let Some(view) = light_probe
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("light_probe".to_string(), view);
+    }
+    body
+}
+
+/// `payload.agent_id` 在目标网关下是否存在：中心只知道上报过的 agent
+/// （`agent_status` 里没有 = 没见过这台机器）。
+///
+/// 与 Agent 详情专用入口（`admin_launch_agent_investigation`）同一口径：建命令前就按网关逐个
+/// 核对，直接回 404，不像以前那样等网关回 `agent_not_found`。
+#[allow(clippy::result_large_err)]
+async fn ensure_payload_agent_exists(
+    state: &ApiState,
+    target_ids: &[String],
+    payload: &Value,
+) -> Result<(), Response> {
+    let Some(agent_id) = payload
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    for gateway_id in target_ids {
+        let agents = state
+            .store
+            .list_agents_by_gateway(gateway_id)
+            .await
+            .map_err(|err| store_error("failed to load agent status", err))?;
+        if !agents.iter().any(|agent| agent.agent_id == agent_id) {
+            return Err(ApiError::not_found(
+                codes::AGENT_NOT_FOUND,
+                format!("unknown agent `{agent_id}` on gateway `{gateway_id}`"),
+            )
+            .into_response());
+        }
+    }
+    Ok(())
+}
+
 // ── 处理器 ───────────────────────────────────────────────────────────────
 
 /// `POST /api/v1/admin/commands`
@@ -818,6 +890,12 @@ pub async fn create_command(
         }
     }
 
+    // Agent 存在性：与 Agent 详情「调查」入口同一口径，建命令前按目标网关逐个核对（重放命中
+    // 已有指令时不查，避免重试被误伤）。
+    if let Err(response) = ensure_payload_agent_exists(&state, &target_ids, &payload).await {
+        return response;
+    }
+
     let command = CommandRecord {
         command_id: new_secret_token("cmd").unwrap_or_default(),
         request_id,
@@ -869,7 +947,7 @@ pub async fn create_command(
 
     if dispatch_now {
         match dispatch_inner(&state, &command, None).await {
-            Ok(updated) => {
+            Ok((updated, light_probe)) => {
                 let targets = state
                     .store
                     .list_target_commands(&updated.command_id)
@@ -877,7 +955,7 @@ pub async fn create_command(
                     .unwrap_or_default();
                 (
                     StatusCode::CREATED,
-                    Json(CommandView::from_records(&updated, &targets)),
+                    Json(command_view_body(&updated, &targets, light_probe)),
                 )
                     .into_response()
             }
@@ -927,7 +1005,7 @@ pub async fn dispatch_command(
     }
 
     match dispatch_inner(&state, &command, request.target_ids).await {
-        Ok(updated) => {
+        Ok((updated, light_probe)) => {
             let targets = state
                 .store
                 .list_target_commands(&updated.command_id)
@@ -935,7 +1013,7 @@ pub async fn dispatch_command(
                 .unwrap_or_default();
             (
                 StatusCode::ACCEPTED,
-                Json(CommandView::from_records(&updated, &targets)),
+                Json(command_view_body(&updated, &targets, light_probe)),
             )
                 .into_response()
         }
@@ -1235,7 +1313,10 @@ pub(crate) async fn create_and_dispatch(
     if let Err(err) = state.store.insert_command(&command, &[]).await {
         return Err(store_error("failed to create command", err));
     }
-    dispatch_inner(state, &command, None).await
+    // 开放面回执不带灯塔探测摘要（它自己的响应体另行组装）。
+    dispatch_inner(state, &command, None)
+        .await
+        .map(|(command, _)| command)
 }
 
 // axum `Response` 作为 Err 载荷是刻意设计：调用方直接 `if let Err(response) = ... { return response; }`。
@@ -1374,7 +1455,10 @@ pub(super) async fn create_and_dispatch_idempotent(
         return Err(store_error("failed to create command", err));
     }
 
-    dispatch_inner(state, &command, None).await
+    // 开放面回执不带灯塔探测摘要（它自己的响应体另行组装）。
+    dispatch_inner(state, &command, None)
+        .await
+        .map(|(command, _)| command)
 }
 
 /// 重放时：**只有「已冻结但没派发」的命令才补派发**。
@@ -1399,7 +1483,9 @@ async fn redispatch_if_validated(
         )
         .into_response());
     }
-    dispatch_inner(state, &command, None).await
+    dispatch_inner(state, &command, None)
+        .await
+        .map(|(command, _)| command)
 }
 
 /// 重放判定：同 kind / target / payload 视为同一请求，异则 409。
@@ -1426,12 +1512,14 @@ fn replay_or_conflict(
 }
 
 /// 展开目标并入队。调用方已做「状态必须是 validated」的判定。
+///
+/// 第二个返回值：派发时自动签发的灯塔探测授权摘要（仅暴露面调查会有）。
 #[allow(clippy::result_large_err)]
 async fn dispatch_inner(
     state: &ApiState,
     command: &CommandRecord,
     requested: Option<Vec<String>>,
-) -> Result<CommandRecord, Response> {
+) -> Result<(CommandRecord, Option<Value>), Response> {
     let Some(proxy) = state.proxy.as_ref() else {
         return Err(ApiError::unavailable(
             codes::COMMAND_STORE_UNAVAILABLE,
@@ -1522,6 +1610,7 @@ async fn dispatch_inner(
     let now = DateTime::now();
     let mut targets = Vec::with_capacity(selected.len());
     let mut last_error = None;
+    let mut light_probe_view: Option<Value> = None;
     for target_id in selected {
         // 网关目标：target_id 就是 gateway_id。
         let gateway_id = target_id.clone();
@@ -1569,7 +1658,11 @@ async fn dispatch_inner(
         }
         // 暴露面调查：版本闸等前置校验通过后、真正入队前才签发灯塔探测许可并补齐 wire 字段。
         let target_wire_body = if needs_exposure_probe {
-            attach_exposure_probe_channel(state, command, &gateway_id, wire_body.clone()).await?
+            let attachment =
+                attach_exposure_probe_channel(state, command, &gateway_id, wire_body.clone())
+                    .await?;
+            light_probe_view = attachment.view;
+            attachment.wire_body
         } else {
             wire_body.clone()
         };
@@ -1624,7 +1717,7 @@ async fn dispatch_inner(
     if let Err(err) = state.store.save_command(&updated).await {
         return Err(store_error("failed to save command", err));
     }
-    Ok(updated)
+    Ok((updated, light_probe_view))
 }
 
 #[cfg(test)]
@@ -2358,8 +2451,8 @@ mod api_tests {
         let attached = attach_exposure_probe_channel(&state, &command, "gw-001", wire)
             .await
             .expect("attach");
-        let body: Value =
-            serde_json::from_str(attached.as_deref().expect("wire body")).expect("json body");
+        let body: Value = serde_json::from_str(attached.wire_body.as_deref().expect("wire body"))
+            .expect("json body");
         assert!(
             body["probe_token"]
                 .as_str()
@@ -2370,6 +2463,11 @@ mod api_tests {
         assert_eq!(lighthouses.len(), 1);
         assert_eq!(lighthouses[0]["lighthouse_id"], "internet");
         assert!(lighthouses[0]["probe_id"].is_string());
+        // 回执摘要（与 Agent 详情「调查」回执同口径）：告诉了运维签给了哪座灯塔。
+        let view = attached.view.expect("light_probe view");
+        assert_eq!(view["queued"], true);
+        assert_eq!(view["ports_source"], "discovered");
+        assert_eq!(view["lighthouses"][0]["lighthouse_id"], "internet");
         let tasks = state
             .store
             .pull_lighthouse_tasks("internet", DateTime::now())
@@ -2378,6 +2476,120 @@ mod api_tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].agent_id, "agent-1");
         assert_eq!(tasks[0].gateway_id, "gw-001");
+    }
+
+    /// 暴露面调查没签发灯塔授权（网关未绑定客户）时：wire 原样下发，回执仍带跳因。
+    #[tokio::test]
+    async fn exposure_investigation_attach_reports_skip_reason() {
+        let mut state = test_state();
+        state.config.light = Some(crate::config::LightConfig {
+            environment_id: "env-default".to_string(),
+            task_ttl_seconds: 300,
+            max_targets: 256,
+            allow_insecure_http: false,
+            external_scan_ttl_seconds: 3600,
+            external_max_addresses: 16,
+            external_max_ports_per_address: 64,
+            external_max_targets: 256,
+            external_port_scan_enabled: true,
+        });
+        let command = CommandRecord {
+            command_id: "cmd-test".to_string(),
+            request_id: "req-test".to_string(),
+            kind: "gateway.agent-investigate".to_string(),
+            target_type: "gateway".to_string(),
+            target_ids: vec!["gw-001".to_string()],
+            payload: json!({"agent_id": "agent-1", "topic": "exposure"}),
+            reason: None,
+            requested_by: None,
+            state: "validated".to_string(),
+            created_by: "admin".to_string(),
+            created_at: DateTime::now(),
+            dispatched_at: None,
+            dispatched_by: None,
+            expires_at: None,
+            cancelled_at: None,
+            last_error: None,
+        };
+        let wire = Some(json!({"agent_id": "agent-1", "topic": "exposure"}).to_string());
+        let attached = attach_exposure_probe_channel(&state, &command, "gw-001", wire.clone())
+            .await
+            .expect("attach");
+        assert_eq!(attached.wire_body, wire, "没签发时 wire 原样下发");
+        let view = attached.view.expect("skip view");
+        assert_eq!(view["queued"], false);
+        assert_eq!(view["reason"], "no_customer_binding");
+    }
+
+    /// 通用 `/commands` 建 Agent 指令：中心没见过的 agent 直接 404（与 Agent 详情入口同口径），
+    /// 已上报过的照常冻结。
+    #[tokio::test]
+    async fn create_agent_command_requires_a_known_agent() {
+        let state = test_state();
+        let make = |key: &'static str, agent_id: &'static str| {
+            let body = json!({
+                "kind": "gateway.agent-investigate",
+                "target": { "type": "gateway", "ids": ["gw-001"] },
+                "payload": { "agent_id": agent_id, "topic": "disk" },
+                "dispatch_now": false
+            });
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/commands")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", key)
+                .body(Body::from(body.to_string()))
+                .expect("request")
+        };
+
+        let missing = super::super::router_for(state.clone())
+            .oneshot(make("k-agent-missing", "agent-1"))
+            .await
+            .expect("response");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(
+            &missing
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(body["error"]["code"], "agent_not_found");
+
+        let now = DateTime::now();
+        state
+            .store
+            .upsert_agent_status(
+                "gw-001",
+                &[crate::infra::StoredAgent {
+                    investigation_runtime: None,
+                    investigations: Vec::new(),
+                    agent_id: "agent-1".to_string(),
+                    gateway_id: "gw-001".to_string(),
+                    instance_id: "inst-1".to_string(),
+                    version: "0.93.0".to_string(),
+                    status: "online".to_string(),
+                    health: "healthy".to_string(),
+                    memory_bytes: None,
+                    cpu_percent: None,
+                    admin_latency_ms: None,
+                    last_seen_at: now,
+                    node_id: None,
+                    hostname: None,
+                    ip_addresses: None,
+                    data_manifest: None,
+                }],
+            )
+            .await
+            .expect("upsert agent");
+        let created = super::super::router_for(state)
+            .oneshot(make("k-agent-known", "agent-1"))
+            .await
+            .expect("response");
+        assert_eq!(created.status(), StatusCode::CREATED);
     }
 }
 

@@ -364,18 +364,29 @@ fn light_probe_channel_fields(outcome: &LightProbeOutcome) -> Option<(String, Ve
     Some((token.clone(), lighthouses))
 }
 
+/// 通用 `/commands` 路径派发「暴露面调查」时补齐灯塔探测通道的结果。
+///
+/// `fields`：要并入 wire payload 的 `probe_token` + `lighthouses[]`（跳过签发时为 `None`）；
+/// `view`：回显给运维的签发摘要（与 Agent 详情专用入口同一口径，含跳因）。
+pub(super) struct ExposureProbeChannel {
+    pub(super) fields: Option<(String, Vec<Value>)>,
+    pub(super) view: Option<Value>,
+}
+
 /// 通用 `/commands` 路径派发「暴露面调查」时补齐灯塔探测通道字段：
 /// 与 Agent 详情专用入口（[`resolve_light_probe`]）同一口径：入队许可 + 返回 `probe_token` / `lighthouses[]`。
-/// 跳过条件（非 exposure / 未配灯塔 / 未绑定 / 无灯塔 / 灯塔开关关闭）返回 `None`，payload 原样下发。
+/// 跳过条件（未配灯塔 / 未绑定 / 无灯塔 / 灯塔开关关闭）时 `fields = None`，payload 原样下发。
 #[allow(clippy::result_large_err)]
-pub(super) async fn exposure_light_probe_fields(
+pub(super) async fn exposure_light_probe_channel(
     state: &ApiState,
     gateway_id: &str,
     agent_id: &str,
-    topic: &str,
-) -> Result<Option<(String, Vec<Value>)>, Response> {
-    let outcome = resolve_light_probe(state, gateway_id, agent_id, topic).await?;
-    Ok(light_probe_channel_fields(&outcome))
+) -> Result<ExposureProbeChannel, Response> {
+    let outcome = resolve_light_probe(state, gateway_id, agent_id, "exposure").await?;
+    Ok(ExposureProbeChannel {
+        fields: light_probe_channel_fields(&outcome),
+        view: outcome.view,
+    })
 }
 
 /// 决定要不要往各灯塔的许可队列入队。
