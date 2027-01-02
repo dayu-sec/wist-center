@@ -68,7 +68,10 @@ pub async fn options_gateway_initial_config() -> Response {
 }
 
 /// 接收 Gateway 上报的 Agent 状态（POST /api/v1/gateway/agents/status；报文体用模型生成的
-/// `wist_control::ReportAgentStatus`，不再本地定义）：以 mTLS 客户端证书鉴权 → store upsert → VM 推送。
+/// `wist_control::ReportAgentStatus`，不再本地定义）：以 mTLS 客户端证书鉴权 → store 全量同步 → VM 推送。
+///
+/// 网关报的是其**注册表全量**（`GET /api/v1/gateway/agents`），因此走 `sync_agent_status`：
+/// 网关侧已删除 / 吊销的 Agent 不在本次列表里，中心会一并清掉，不留残行。
 pub async fn submit_agent_status(
     State(state): State<ApiState>,
     identity: Option<Extension<VerifiedGatewayIdentity>>,
@@ -109,7 +112,7 @@ pub async fn submit_agent_status(
                 .collect();
             if let Err(err) = state
                 .store
-                .upsert_agent_status(&input.gateway_id, &stored)
+                .sync_agent_status(&input.gateway_id, &stored)
                 .await
             {
                 return super::error::internal_response(

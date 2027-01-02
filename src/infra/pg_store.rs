@@ -385,6 +385,52 @@ ON CONFLICT (agent_id) DO UPDATE SET
         EXCLUDED.investigation_runtime, agent_status.investigation_runtime)
 "#;
 
+/// 绑参数并 upsert 一行 Agent 状态（独立连接与事务内共用）。
+async fn upsert_agent_row(
+    conn: &mut sqlx::PgConnection,
+    gateway_id: &str,
+    agent: &StoredAgent,
+) -> Result<(), StoreError> {
+    let last_seen_at = agent.last_seen_at.to_chrono();
+    let data_manifest = agent
+        .data_manifest
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .source_err(StoreReason::Json, "serialize agent data manifest")?;
+    let investigations = serde_json::to_value(&agent.investigations)
+        .source_err(StoreReason::Json, "serialize agent investigations")?;
+    let investigation_runtime = agent
+        .investigation_runtime
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .source_err(StoreReason::Json, "serialize agent investigation runtime")?;
+    // 旧 / 降级生产者不带清单（`NULL`）：保留上一次可信值，不把中心页擦成「从未上报」。
+    // 新网关总是 `Some`（哪怕空列表），所以 `NULL` 只可能来自旧报文。
+    sqlx::query(AGENT_STATUS_UPSERT_SQL)
+        .bind(&agent.agent_id)
+        .bind(gateway_id)
+        .bind(&agent.instance_id)
+        .bind(&agent.version)
+        .bind(&agent.status)
+        .bind(&agent.health)
+        .bind(agent.memory_bytes)
+        .bind(agent.cpu_percent)
+        .bind(agent.admin_latency_ms)
+        .bind(last_seen_at)
+        .bind(&agent.node_id)
+        .bind(&agent.hostname)
+        .bind(agent.ip_addresses.as_deref())
+        .bind(data_manifest)
+        .bind(investigations)
+        .bind(investigation_runtime)
+        .execute(conn)
+        .await
+        .source_raw_err(StoreReason::Sql, "upsert agent status")?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Store for PgStore {
     async fn seed(&self, seeds: &[GatewayCredentialSeed]) -> Result<bool, StoreError> {
@@ -828,45 +874,44 @@ impl Store for PgStore {
         gateway_id: &str,
         agents: &[StoredAgent],
     ) -> Result<(), StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .source_raw_err(StoreReason::Sql, "begin agent status upsert")?;
         for agent in agents {
-            let last_seen_at = agent.last_seen_at.to_chrono();
-            let data_manifest = agent
-                .data_manifest
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .source_err(StoreReason::Json, "serialize agent data manifest")?;
-            let investigations = serde_json::to_value(&agent.investigations)
-                .source_err(StoreReason::Json, "serialize agent investigations")?;
-            let investigation_runtime = agent
-                .investigation_runtime
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .source_err(StoreReason::Json, "serialize agent investigation runtime")?;
-            // 旧 / 降级生产者不带清单（`NULL`）：保留上一次可信值，不把中心页擦成「从未上报」。
-            // 新网关总是 `Some`（哪怕空列表），所以 `NULL` 只可能来自旧报文。
-            sqlx::query(AGENT_STATUS_UPSERT_SQL)
-                .bind(&agent.agent_id)
-                .bind(gateway_id)
-                .bind(&agent.instance_id)
-                .bind(&agent.version)
-                .bind(&agent.status)
-                .bind(&agent.health)
-                .bind(agent.memory_bytes)
-                .bind(agent.cpu_percent)
-                .bind(agent.admin_latency_ms)
-                .bind(last_seen_at)
-                .bind(&agent.node_id)
-                .bind(&agent.hostname)
-                .bind(agent.ip_addresses.as_deref())
-                .bind(data_manifest)
-                .bind(investigations)
-                .bind(investigation_runtime)
-                .execute(&self.pool)
-                .await
-                .source_raw_err(StoreReason::Sql, "upsert agent status")?;
+            upsert_agent_row(&mut tx, gateway_id, agent).await?;
         }
+        tx.commit()
+            .await
+            .source_raw_err(StoreReason::Sql, "commit agent status upsert")?;
+        Ok(())
+    }
+
+    async fn sync_agent_status(
+        &self,
+        gateway_id: &str,
+        agents: &[StoredAgent],
+    ) -> Result<(), StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .source_raw_err(StoreReason::Sql, "begin agent status sync")?;
+        for agent in agents {
+            upsert_agent_row(&mut tx, gateway_id, agent).await?;
+        }
+        // 网关上报的是**全量注册表**：本次没出现的 Agent 已在网关侧删除 / 吊销，中心不再留残行。
+        let keep: Vec<String> = agents.iter().map(|agent| agent.agent_id.clone()).collect();
+        sqlx::query("DELETE FROM agent_status WHERE gateway_id = $1 AND NOT (agent_id = ANY($2))")
+            .bind(gateway_id)
+            .bind(&keep)
+            .execute(&mut *tx)
+            .await
+            .source_raw_err(StoreReason::Sql, "prune stale agent status")?;
+        tx.commit()
+            .await
+            .source_raw_err(StoreReason::Sql, "commit agent status sync")?;
         Ok(())
     }
 

@@ -944,6 +944,13 @@ pub trait Store: Send + Sync + std::fmt::Debug {
         gateway_id: &str,
         agents: &[StoredAgent],
     ) -> Result<(), StoreError>;
+    /// 用网关上报的**全量注册表**同步其下 Agent 状态：先 upsert 本次上报的，
+    /// 再删除该网关下本次没出现的行（网关侧已删除 / 吊销的 Agent 不再残留）。
+    async fn sync_agent_status(
+        &self,
+        gateway_id: &str,
+        agents: &[StoredAgent],
+    ) -> Result<(), StoreError>;
     /// 生命周期：Provisioned → Initializing（Gateway 首次拉取初始配置时）。
     async fn mark_gateway_initializing(&self, gateway_id: &str) -> Result<(), StoreError>;
     /// 记录一次生命周期转变事件（append-only 过程历史）。
@@ -1229,6 +1236,37 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn get_light_settings(&self) -> Result<Option<StoredLightSettings>, StoreError>;
     /// 写入 / 覆盖中心灯塔实测开关（单例行）。
     async fn save_light_settings(&self, settings: &StoredLightSettings) -> Result<(), StoreError>;
+}
+
+/// 把一次上报的 Agent 状态合并进快照（upsert 语义）：
+/// 旧 / 降级生产者不带清单或运行态时保留上一次可信值。
+fn merge_agents_into_snapshot(
+    snapshot: &mut CenterStoreSnapshot,
+    gateway_id: &str,
+    agents: &[StoredAgent],
+) {
+    for mut agent in agents.iter().cloned() {
+        agent.gateway_id = gateway_id.to_string();
+        // 旧 / 降级生产者不带清单（`None`）：保留上一次可信值，不把中心页擦成“从未上报”。
+        // 新网关总是 `Some`（哪怕空列表），所以 `None` 只可能来自旧报文。
+        if agent.data_manifest.is_none()
+            && let Some(previous) = snapshot.agents.get(&agent.agent_id)
+        {
+            agent.data_manifest = previous.data_manifest.clone();
+        }
+        // 同上：空表 = 旧报文不报（新网关总会带在飞那条），保留上一次可信值。
+        if agent.investigations.is_empty()
+            && let Some(previous) = snapshot.agents.get(&agent.agent_id)
+        {
+            agent.investigations = previous.investigations.clone();
+        }
+        if agent.investigation_runtime.is_none()
+            && let Some(previous) = snapshot.agents.get(&agent.agent_id)
+        {
+            agent.investigation_runtime = previous.investigation_runtime.clone();
+        }
+        snapshot.agents.insert(agent.agent_id.clone(), agent);
+    }
 }
 
 impl FileStore {
@@ -1618,28 +1656,22 @@ impl FileStore {
         agents: &[StoredAgent],
     ) -> Result<(), StoreError> {
         self.update(|snapshot| {
-            for mut agent in agents.iter().cloned() {
-                agent.gateway_id = gateway_id.to_string();
-                // 旧 / 降级生产者不带清单（`None`）：保留上一次可信值，不把中心页擦成“从未上报”。
-                // 新网关总是 `Some`（哪怕空列表），所以 `None` 只可能来自旧报文。
-                if agent.data_manifest.is_none()
-                    && let Some(previous) = snapshot.agents.get(&agent.agent_id)
-                {
-                    agent.data_manifest = previous.data_manifest.clone();
-                }
-                // 同上：空表 = 旧报文不报（新网关总会带在飞那条），保留上一次可信值。
-                if agent.investigations.is_empty()
-                    && let Some(previous) = snapshot.agents.get(&agent.agent_id)
-                {
-                    agent.investigations = previous.investigations.clone();
-                }
-                if agent.investigation_runtime.is_none()
-                    && let Some(previous) = snapshot.agents.get(&agent.agent_id)
-                {
-                    agent.investigation_runtime = previous.investigation_runtime.clone();
-                }
-                snapshot.agents.insert(agent.agent_id.clone(), agent);
-            }
+            merge_agents_into_snapshot(snapshot, gateway_id, agents);
+        })
+    }
+
+    /// 全量同步：按本次上报 upsert，并删掉该网关下本次没出现的 Agent 行（网关侧已删除）。
+    pub fn sync_agent_status(
+        &self,
+        gateway_id: &str,
+        agents: &[StoredAgent],
+    ) -> Result<(), StoreError> {
+        self.update(|snapshot| {
+            merge_agents_into_snapshot(snapshot, gateway_id, agents);
+            snapshot.agents.retain(|agent_id, agent| {
+                agent.gateway_id != gateway_id
+                    || agents.iter().any(|keep| keep.agent_id == *agent_id)
+            });
         })
     }
 
@@ -2943,6 +2975,14 @@ impl Store for FileStore {
         agents: &[StoredAgent],
     ) -> Result<(), StoreError> {
         FileStore::upsert_agent_status(self, gateway_id, agents)
+    }
+
+    async fn sync_agent_status(
+        &self,
+        gateway_id: &str,
+        agents: &[StoredAgent],
+    ) -> Result<(), StoreError> {
+        FileStore::sync_agent_status(self, gateway_id, agents)
     }
 
     async fn list_agents_by_gateway(
@@ -5060,6 +5100,60 @@ mod tests {
         assert!(
             agents[0].data_manifest.is_some(),
             "老报文不能把上一次可信的清单擦成 None"
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    /// 全量同步：网关上报里没出现的 Agent（网关侧已删除 / 吊销）要被清掉；
+    /// 其它网关的 Agent 不受影响；全量上报为空时也不留残行。
+    #[test]
+    fn sync_agent_status_prunes_agents_missing_from_the_report() {
+        let path = test_store_path();
+        let store = FileStore::new(&path);
+        let agent = |agent_id: &str| StoredAgent {
+            investigation_runtime: None,
+            investigations: Vec::new(),
+            agent_id: agent_id.to_string(),
+            gateway_id: "gw-1".to_string(),
+            instance_id: format!("inst-{agent_id}"),
+            version: "0.4.0".to_string(),
+            status: "offline".to_string(),
+            health: "healthy".to_string(),
+            memory_bytes: None,
+            cpu_percent: None,
+            admin_latency_ms: None,
+            last_seen_at: DateTime::now(),
+            node_id: None,
+            hostname: None,
+            ip_addresses: None,
+            data_manifest: None,
+        };
+        store
+            .sync_agent_status("gw-1", &[agent("a1"), agent("a2")])
+            .expect("seed sync");
+        store
+            .upsert_agent_status("gw-2", &[agent("b1")])
+            .expect("other gateway");
+        store
+            .sync_agent_status("gw-1", &[agent("a1")])
+            .expect("sync after delete");
+        let gw1: Vec<String> = store
+            .list_agents_by_gateway("gw-1")
+            .expect("list gw-1")
+            .into_iter()
+            .map(|agent| agent.agent_id)
+            .collect();
+        assert_eq!(gw1, vec!["a1".to_string()], "已删除的 a2 要清掉");
+        let gw2 = store.list_agents_by_gateway("gw-2").expect("list gw-2");
+        assert_eq!(gw2.len(), 1, "别的网关不受影响");
+        assert_eq!(gw2[0].agent_id, "b1");
+        store.sync_agent_status("gw-1", &[]).expect("empty sync");
+        assert!(
+            store
+                .list_agents_by_gateway("gw-1")
+                .expect("list")
+                .is_empty(),
+            "全量上报为空时不留残行"
         );
         let _ = fs::remove_file(path);
     }
