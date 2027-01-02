@@ -259,35 +259,23 @@ fn payload_has_probe_channel(payload: &Value) -> bool {
         || payload.get("lighthouses").is_some()
 }
 
-/// 暴露面调查走通用 `/commands` 时，在**派发阶段**补齐灯塔探测通道字段：
+/// 暴露面调查走通用 `/commands` 时，在**派发阶段、真正入队前**补齐灯塔探测通道字段：
 /// 与 Agent 详情专用入口（`admin_launch_agent_investigation`）同一口径——中心向灯塔入队许可，
 /// 再把 `probe_token` / `lighthouses[]` 随 wire payload 下发（不写回存储 payload，
 /// 否则会破坏幂等重放的 payload 比较）。调用方已显式带 probe 字段时原样不动。
+/// 应在网关版本闸等前置校验通过后再调，避免许可白签。
 #[allow(clippy::result_large_err)]
 async fn attach_exposure_probe_channel(
     state: &ApiState,
     command: &CommandRecord,
-    selected: &[String],
-    wire_kind: &str,
+    gateway_id: &str,
     wire_body: Option<String>,
 ) -> Result<Option<String>, Response> {
-    if wire_kind != crate::wparse_proxy::KIND_INVESTIGATE_AGENT
-        || command.payload.get("topic").and_then(Value::as_str) != Some("exposure")
+    if command.payload.get("topic").and_then(Value::as_str) != Some("exposure")
         || payload_has_probe_channel(&command.payload)
     {
         return Ok(wire_body);
     }
-    if selected.len() != 1 {
-        return Err(ApiError::unprocessable(
-            codes::COMMAND_PAYLOAD_INVALID,
-            format!(
-                "暴露面调查自动签发灯塔探测授权仅支持单个目标网关（当前 {} 个）",
-                selected.len()
-            ),
-        )
-        .into_response());
-    }
-    let gateway_id = selected[0].as_str();
     let agent_id = command
         .payload
         .get("agent_id")
@@ -1505,10 +1493,21 @@ async fn dispatch_inner(
         )
         .into_response());
     }
-    // 暴露面调查（走通用 `/commands` 时）：在派发阶段补齐灯塔探测通道字段，
-    // 与 Agent 详情专用入口同口径；不写回存储 payload（幂等重放比较 payload）。
-    let wire_body =
-        attach_exposure_probe_channel(state, command, &selected, wire_kind, wire_body).await?;
+    // 暴露面调查（走通用 `/commands` 时）：不在这里签发灯塔探测许可——
+    // 先只确认只能单目标（许可/取件号绑定网关 + agent），真正入队前（版本闸等通过后）再签。
+    let needs_exposure_probe = wire_kind == crate::wparse_proxy::KIND_INVESTIGATE_AGENT
+        && command.payload.get("topic").and_then(Value::as_str) == Some("exposure")
+        && !payload_has_probe_channel(&command.payload);
+    if needs_exposure_probe && selected.len() != 1 {
+        return Err(ApiError::unprocessable(
+            codes::COMMAND_PAYLOAD_INVALID,
+            format!(
+                "暴露面调查自动签发灯塔探测授权仅支持单个目标网关（当前 {} 个）",
+                selected.len()
+            ),
+        )
+        .into_response());
+    }
     // 调查：中心铸的 `command_id` 在**派发时**注入——它要一路贯通到报告正文与证据库索引。
     // 不放在 create 的 payload 里：幂等重放比较的是 payload，随机 id 会让重试变成冲突。
     let wire_body = if wire_kind_carries_command_id(wire_kind) {
@@ -1568,8 +1567,14 @@ async fn dispatch_inner(
                 continue;
             }
         }
+        // 暴露面调查：版本闸等前置校验通过后、真正入队前才签发灯塔探测许可并补齐 wire 字段。
+        let target_wire_body = if needs_exposure_probe {
+            attach_exposure_probe_channel(state, command, &gateway_id, wire_body.clone()).await?
+        } else {
+            wire_body.clone()
+        };
         match proxy
-            .enqueue_control_with_body(&gateway_id, wire_kind, wire_body.as_deref())
+            .enqueue_control_with_body(&gateway_id, wire_kind, target_wire_body.as_deref())
             .await
         {
             Ok((target_command_id, _reused)) => targets.push(TargetCommandRecord {
@@ -2350,15 +2355,9 @@ mod api_tests {
             last_error: None,
         };
         let wire = Some(json!({"agent_id": "agent-1", "topic": "exposure"}).to_string());
-        let attached = attach_exposure_probe_channel(
-            &state,
-            &command,
-            &["gw-001".to_string()],
-            crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
-            wire,
-        )
-        .await
-        .expect("attach");
+        let attached = attach_exposure_probe_channel(&state, &command, "gw-001", wire)
+            .await
+            .expect("attach");
         let body: Value =
             serde_json::from_str(attached.as_deref().expect("wire body")).expect("json body");
         assert!(
