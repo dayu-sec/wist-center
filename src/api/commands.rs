@@ -252,6 +252,66 @@ fn fact_refresh_wire_for(payload: &Value) -> Result<(&'static str, Option<String
     ))
 }
 
+/// payload 里是否已带灯塔探测通道字段（调用方显式提供时不再自动签发）。
+fn payload_has_probe_channel(payload: &Value) -> bool {
+    payload.get("probe_token").is_some()
+        || payload.get("probe_id").is_some()
+        || payload.get("lighthouses").is_some()
+}
+
+/// 暴露面调查走通用 `/commands` 时，在**派发阶段**补齐灯塔探测通道字段：
+/// 与 Agent 详情专用入口（`admin_launch_agent_investigation`）同一口径——中心向灯塔入队许可，
+/// 再把 `probe_token` / `lighthouses[]` 随 wire payload 下发（不写回存储 payload，
+/// 否则会破坏幂等重放的 payload 比较）。调用方已显式带 probe 字段时原样不动。
+#[allow(clippy::result_large_err)]
+async fn attach_exposure_probe_channel(
+    state: &ApiState,
+    command: &CommandRecord,
+    selected: &[String],
+    wire_kind: &str,
+    wire_body: Option<String>,
+) -> Result<Option<String>, Response> {
+    if wire_kind != crate::wparse_proxy::KIND_INVESTIGATE_AGENT
+        || command.payload.get("topic").and_then(Value::as_str) != Some("exposure")
+        || payload_has_probe_channel(&command.payload)
+    {
+        return Ok(wire_body);
+    }
+    if selected.len() != 1 {
+        return Err(ApiError::unprocessable(
+            codes::COMMAND_PAYLOAD_INVALID,
+            format!(
+                "暴露面调查自动签发灯塔探测授权仅支持单个目标网关（当前 {} 个）",
+                selected.len()
+            ),
+        )
+        .into_response());
+    }
+    let gateway_id = selected[0].as_str();
+    let agent_id = command
+        .payload
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some((token, lighthouses)) = super::agent_investigations::exposure_light_probe_fields(
+        state, gateway_id, agent_id, "exposure",
+    )
+    .await?
+    else {
+        return Ok(wire_body);
+    };
+    let mut body: Value = wire_body
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| json!({}));
+    let Some(object) = body.as_object_mut() else {
+        return Ok(wire_body);
+    };
+    object.insert("probe_token".to_string(), Value::String(token));
+    object.insert("lighthouses".to_string(), Value::Array(lighthouses));
+    Ok(Some(body.to_string()))
+}
+
 struct ProbeChannelFields {
     probe_token: String,
     probe_id: Option<String>,
@@ -681,6 +741,22 @@ pub async fn create_command(
     }
     if let Err(detail) = wire_for_detail(kind, &payload) {
         return ApiError::unprocessable(codes::COMMAND_PAYLOAD_INVALID, detail).into_response();
+    }
+    // 暴露面调查的灯塔探测通道（`probe_token` / `lighthouses[]`）由中心在派发时自动签发，
+    // 一次只能对应一台目标网关（许可与取件号绑定到具体网关 + agent）。
+    if kind == "gateway.agent-investigate"
+        && payload.get("topic").and_then(Value::as_str) == Some("exposure")
+        && !payload_has_probe_channel(&payload)
+        && target_ids.len() != 1
+    {
+        return ApiError::unprocessable(
+            codes::COMMAND_PAYLOAD_INVALID,
+            format!(
+                "暴露面调查自动签发灯塔探测授权仅支持单个目标网关（当前 {} 个）",
+                target_ids.len()
+            ),
+        )
+        .into_response();
     }
 
     let dispatch_now = request.dispatch_now.unwrap_or(true);
@@ -1429,6 +1505,10 @@ async fn dispatch_inner(
         )
         .into_response());
     }
+    // 暴露面调查（走通用 `/commands` 时）：在派发阶段补齐灯塔探测通道字段，
+    // 与 Agent 详情专用入口同口径；不写回存储 payload（幂等重放比较 payload）。
+    let wire_body =
+        attach_exposure_probe_channel(state, command, &selected, wire_kind, wire_body).await?;
     // 调查：中心铸的 `command_id` 在**派发时**注入——它要一路贯通到报告正文与证据库索引。
     // 不放在 create 的 payload 里：幂等重放比较的是 payload，随机 id 会让重试变成冲突。
     let wire_body = if wire_kind_carries_command_id(wire_kind) {
@@ -2192,6 +2272,113 @@ mod api_tests {
         .await
         .expect_err("过期命令不得重发");
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    /// 暴露面调查（通用 `/commands`）：只能单目标网关（灯塔许可绑定到具体网关 + agent）。
+    #[tokio::test]
+    async fn exposure_investigation_requires_single_target_gateway() {
+        let body = r#"{
+            "kind": "gateway.agent-investigate",
+            "target": { "type": "gateway", "ids": ["gw-001", "gw-002"] },
+            "payload": { "agent_id": "agent-1", "topic": "exposure" },
+            "dispatch_now": false
+        }"#;
+        let (status, response) = send(
+            "POST",
+            "/api/v1/admin/commands",
+            Some("key-exposure-multi"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(response["error"]["code"], "command_payload_invalid");
+    }
+
+    /// 暴露面调查（通用 `/commands`）：派发时自动签发灯塔探测通道字段（与专用入口同口径）。
+    #[tokio::test]
+    async fn exposure_investigation_dispatch_attaches_light_probe_channel() {
+        let mut state = test_state();
+        state.config.light = Some(crate::config::LightConfig {
+            environment_id: "env-default".to_string(),
+            task_ttl_seconds: 300,
+            max_targets: 256,
+            allow_insecure_http: false,
+            external_scan_ttl_seconds: 3600,
+            external_max_addresses: 16,
+            external_max_ports_per_address: 64,
+            external_max_targets: 256,
+            external_port_scan_enabled: true,
+        });
+        state
+            .store
+            .bind_gateway_customer("gw-001", "tenant-dev", 100, "test")
+            .await
+            .expect("bind customer");
+        let now = DateTime::now();
+        state
+            .store
+            .upsert_lighthouse_node(&crate::infra::LighthouseNode {
+                lighthouse_id: "internet".to_string(),
+                node_gateway_id: "gw-001".to_string(),
+                kind: crate::infra::LighthouseKind::Internet,
+                vantage_id: "internet".to_string(),
+                tenant_id: None,
+                endpoint: "https://internet.example.test".to_string(),
+                ca_pem: None,
+                network: None,
+                registered_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .expect("lighthouse node");
+        let command = CommandRecord {
+            command_id: "cmd-test".to_string(),
+            request_id: "req-test".to_string(),
+            kind: "gateway.agent-investigate".to_string(),
+            target_type: "gateway".to_string(),
+            target_ids: vec!["gw-001".to_string()],
+            payload: json!({"agent_id": "agent-1", "topic": "exposure"}),
+            reason: None,
+            requested_by: None,
+            state: "validated".to_string(),
+            created_by: "admin".to_string(),
+            created_at: DateTime::now(),
+            dispatched_at: None,
+            dispatched_by: None,
+            expires_at: None,
+            cancelled_at: None,
+            last_error: None,
+        };
+        let wire = Some(json!({"agent_id": "agent-1", "topic": "exposure"}).to_string());
+        let attached = attach_exposure_probe_channel(
+            &state,
+            &command,
+            &["gw-001".to_string()],
+            crate::wparse_proxy::KIND_INVESTIGATE_AGENT,
+            wire,
+        )
+        .await
+        .expect("attach");
+        let body: Value =
+            serde_json::from_str(attached.as_deref().expect("wire body")).expect("json body");
+        assert!(
+            body["probe_token"]
+                .as_str()
+                .is_some_and(|token| token.starts_with("plt")),
+            "缺少 probe_token：{body}"
+        );
+        let lighthouses = body["lighthouses"].as_array().expect("lighthouses");
+        assert_eq!(lighthouses.len(), 1);
+        assert_eq!(lighthouses[0]["lighthouse_id"], "internet");
+        assert!(lighthouses[0]["probe_id"].is_string());
+        let tasks = state
+            .store
+            .pull_lighthouse_tasks("internet", DateTime::now())
+            .await
+            .expect("pull tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].agent_id, "agent-1");
+        assert_eq!(tasks[0].gateway_id, "gw-001");
     }
 }
 

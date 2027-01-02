@@ -225,8 +225,8 @@ pub async fn admin_launch_agent_investigation(
         .into_response();
     }
     // 目标存在性：中心只知道上报过的 agent（没有 `agent_status` 行 = 没见过这台机器）。
-    let agent = match find_agent(&state, &gateway_id, &agent_id).await {
-        Ok(Some(agent)) => agent,
+    match find_agent(&state, &gateway_id, &agent_id).await {
+        Ok(Some(_)) => {}
         Ok(None) => {
             return ApiError::not_found(
                 codes::AGENT_NOT_FOUND,
@@ -268,38 +268,17 @@ pub async fn admin_launch_agent_investigation(
     }
     // 暴露面外部可达性：先向灯塔登记授权，再把取件号随调查命令下发给目标 agent。
     // 端口由本次暴露面调查发现（agentd 本地扫描后随灯塔认领提交），接口不接受固定端口参数。
-    let light_probe = match resolve_light_probe(&state, &gateway_id, &agent, topic).await {
+    let light_probe = match resolve_light_probe(&state, &gateway_id, &agent_id, topic).await {
         Ok(outcome) => outcome,
         Err(response) => return response,
     };
 
     // payload 只留「查什么」：`path` 不在词表里（见上方文档）。
     let mut payload = launch_payload(&agent_id, topic, &request, on_busy);
-    if let Some(token) = light_probe.token.as_ref()
-        && !light_probe.permits.is_empty()
+    if let Some((token, lighthouses)) = light_probe_channel_fields(&light_probe)
         && let Some(object) = payload.as_object_mut()
     {
-        object.insert("probe_token".to_string(), Value::String(token.clone()));
-        let lighthouses: Vec<Value> = light_probe
-            .permits
-            .iter()
-            .map(|permit| {
-                let mut item = json!({
-                    "lighthouse_id": permit.node.lighthouse_id,
-                    "vantage_id": permit.node.vantage_id,
-                    "kind": permit.node.kind.as_str(),
-                    "endpoint": permit.node.endpoint,
-                    "probe_id": permit.probe_id,
-                });
-                if let Some(ca_pem) = permit.node.ca_pem.as_ref() {
-                    item["ca_pem"] = Value::String(ca_pem.clone());
-                }
-                if let Some(network) = permit.node.effective_network() {
-                    item["network"] = Value::String(network.to_string());
-                }
-                item
-            })
-            .collect();
+        object.insert("probe_token".to_string(), Value::String(token));
         object.insert("lighthouses".to_string(), Value::Array(lighthouses));
     }
     match create_and_dispatch(
@@ -355,6 +334,50 @@ struct LighthousePermitRef {
     probe_id: String,
 }
 
+/// 把灯塔通道结果转成要并入调查 payload 的字段（`probe_token` + `lighthouses[]`）。
+/// 没有取件号或许可为空时返回 `None`。
+fn light_probe_channel_fields(outcome: &LightProbeOutcome) -> Option<(String, Vec<Value>)> {
+    let token = outcome.token.as_ref()?;
+    if outcome.permits.is_empty() {
+        return None;
+    }
+    let lighthouses: Vec<Value> = outcome
+        .permits
+        .iter()
+        .map(|permit| {
+            let mut item = json!({
+                "lighthouse_id": permit.node.lighthouse_id,
+                "vantage_id": permit.node.vantage_id,
+                "kind": permit.node.kind.as_str(),
+                "endpoint": permit.node.endpoint,
+                "probe_id": permit.probe_id,
+            });
+            if let Some(ca_pem) = permit.node.ca_pem.as_ref() {
+                item["ca_pem"] = Value::String(ca_pem.clone());
+            }
+            if let Some(network) = permit.node.effective_network() {
+                item["network"] = Value::String(network.to_string());
+            }
+            item
+        })
+        .collect();
+    Some((token.clone(), lighthouses))
+}
+
+/// 通用 `/commands` 路径派发「暴露面调查」时补齐灯塔探测通道字段：
+/// 与 Agent 详情专用入口（[`resolve_light_probe`]）同一口径：入队许可 + 返回 `probe_token` / `lighthouses[]`。
+/// 跳过条件（非 exposure / 未配灯塔 / 未绑定 / 无灯塔 / 灯塔开关关闭）返回 `None`，payload 原样下发。
+#[allow(clippy::result_large_err)]
+pub(super) async fn exposure_light_probe_fields(
+    state: &ApiState,
+    gateway_id: &str,
+    agent_id: &str,
+    topic: &str,
+) -> Result<Option<(String, Vec<Value>)>, Response> {
+    let outcome = resolve_light_probe(state, gateway_id, agent_id, topic).await?;
+    Ok(light_probe_channel_fields(&outcome))
+}
+
 /// 决定要不要往各灯塔的许可队列入队。
 ///
 /// 简单模型：中心不直接连灯塔；
@@ -366,7 +389,7 @@ struct LighthousePermitRef {
 async fn resolve_light_probe(
     state: &ApiState,
     gateway_id: &str,
-    agent: &StoredAgent,
+    agent_id: &str,
     topic: &str,
 ) -> Result<LightProbeOutcome, Response> {
     let skipped = |reason: &str| LightProbeOutcome {
@@ -393,7 +416,7 @@ async fn resolve_light_probe(
         log::info!(
             "event=LightProbeSkipped gateway_id={} agent_id={} reason=\"light_disabled\"",
             gateway_id,
-            agent.agent_id
+            agent_id
         );
         return Ok(skipped("light_disabled"));
     }
@@ -418,7 +441,7 @@ async fn resolve_light_probe(
         log::warn!(
             "event=LightProbeSkipped gateway_id={} agent_id={} reason=\"no_customer_binding\"",
             gateway_id,
-            agent.agent_id
+            agent_id
         );
         return Ok(skipped("no_customer_binding"));
     };
@@ -470,7 +493,7 @@ async fn resolve_light_probe(
         log::warn!(
             "event=LightProbeSkipped gateway_id={} agent_id={} reason=\"no_lighthouse_registered\"",
             gateway_id,
-            agent.agent_id
+            agent_id
         );
         return Ok(skipped("no_lighthouse_registered"));
     }
@@ -551,7 +574,7 @@ async fn resolve_light_probe(
             kind: node.kind,
             tenant_id: tenant_id.clone(),
             env_id: env_id.clone(),
-            agent_id: agent.agent_id.clone(),
+            agent_id: agent_id.to_string(),
             gateway_id: gateway_id.to_string(),
             mode: mode.to_string(),
             ports: ports.clone(),
@@ -577,7 +600,7 @@ async fn resolve_light_probe(
     log::info!(
         "event=LightPermitsQueued gateway_id={} agent_id={} lighthouses={} mode={} targets={}",
         gateway_id,
-        agent.agent_id,
+        agent_id,
         permits.len(),
         mode,
         ports.len()
